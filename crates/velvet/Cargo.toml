@@ -1,0 +1,20 @@
+[package]
+name = "velvet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+env_logger = "0.11.13"
+image = "0.25.10"
+log = "0.4.35"
+velvet-backend-sdl3 = { version = "0.1.0", path = "../velvet-backend-sdl3" }
+velvet-core = { version = "0.1.0", path = "../velvet-core" }
+
+[dev-dependencies]
+vello = "0.12.1"
+peniko = "0.6.1"
+image = "0.25.10"
+pollster = "1.0.3"
+wgpu = "30.0.2"

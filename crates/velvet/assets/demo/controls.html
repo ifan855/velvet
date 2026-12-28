@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  :root {
+    --bg: oklch(0.14 0.015 260);
+    --panel: oklch(0.19 0.018 260);
+    --panel-2: oklch(0.23 0.02 260);
+    --ink: oklch(0.95 0.005 260);
+    --muted: oklch(0.65 0.02 260);
+    --accent: oklch(0.78 0.16 165);
+    --danger: oklch(0.68 0.2 25);
+  }
+  body {
+    min-height: 100dvh;
+    margin: 0;
+    padding: 40px;
+    display: flex;
+    gap: 26px;
+    font-family: Inter, sans-serif;
+    color: var(--ink);
+    background: linear-gradient(160deg, oklch(0.13 0.015 260), oklch(0.17 0.02 240));
+  }
+  .panel {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    padding: 26px;
+    border-radius: 22px;
+    background: var(--panel);
+    border: 1px solid oklch(0.95 0.01 260 / 7%);
+    box-shadow: 0 20px 60px oklch(0 0 0 / 35%);
+  }
+  .panel h2 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.3px; }
+  .panel h2::after { content: ""; }
+  .row { display: flex; align-items: center; gap: 12px; }
+  .row.wrap { flex-wrap: wrap; }
+  .muted { color: var(--muted); font-size: 13px; }
+  /* Buttons */
+  .btn {
+    padding: 11px 20px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid oklch(0.95 0.01 260 / 10%);
+    background: var(--panel-2);
+    color: var(--ink);
+    transition: transform 0.2s ease, background-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .btn:hover { transform: translateY(-1px); background: oklch(0.27 0.02 260); }
+  .btn:active { transform: scale(0.96); }
+  .btn.accent {
+    border-color: transparent;
+    color: oklch(0.16 0.05 165);
+    background: linear-gradient(135deg, oklch(0.85 0.14 165), var(--accent));
+    box-shadow: 0 8px 22px oklch(0.78 0.16 165 / 30%);
+  }
+  .btn.accent:hover { box-shadow: 0 12px 30px oklch(0.78 0.16 165 / 45%); }
+  .btn.danger {
+    border-color: transparent;
+    color: oklch(0.95 0.01 260);
+    background: linear-gradient(135deg, oklch(0.62 0.19 25), var(--danger));
+  }
+  /* Checkbox: fully drawn with CSS state (:checked) */
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .check .box {
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    border: 2px solid oklch(0.95 0.01 260 / 25%);
+    background: oklch(0.95 0.01 260 / 6%);
+    transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.15s ease;
+  }
+  .check input { display: none; }
+  .check .box::before { content: ""; }
+  .check input:checked ~ .box {
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+  .check input:checked ~ .box::before {
+    content: "✓";
+    color: oklch(0.16 0.05 165);
+    font-weight: 700;
+  }
+  .check:hover .box { transform: scale(1.08); }
+  /* Toggle: pill with sliding knob via :checked */
+  .toggle {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 14px;
+    cursor: pointer;
+  }
+  .toggle .pill {
+    width: 46px;
+    height: 26px;
+    border-radius: 999px;
+    background: oklch(0.95 0.01 260 / 14%);
+    transition: background-color 0.25s ease;
+  }
+  .toggle input { display: none; }
+  .toggle .pill::before {
+    content: "";
+    display: block;
+    width: 20px;
+    height: 20px;
+    margin: 3px;
+    border-radius: 50%;
+    background: oklch(0.98 0 0);
+    box-shadow: 0 1px 3px oklch(0 0 0 / 40%);
+    transition: transform 0.25s ease;
+  }
+  .toggle input:checked ~ .pill { background: var(--accent); }
+  .toggle input:checked ~ .pill::before { transform: translateX(20px); }
+  /* Segmented via radio buttons */
+  .segmented { display: flex; padding: 4px; border-radius: 12px; background: oklch(0.95 0.01 260 / 6%); gap: 4px; }
+  .segmented label {
+    padding: 8px 16px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    color: var(--muted);
+    transition: background-color 0.2s ease, color 0.2s ease;
+  }
+  .segmented input { display: none; }
+  .segmented input:checked + label {
+    background: var(--panel-2);
+    color: var(--ink);
+    box-shadow: 0 1px 4px oklch(0 0 0 / 25%);
+  }
+  /* Text input */
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .field label { font-size: 12px; letter-spacing: 1px; text-transform: uppercase; color: var(--muted); }
+  .field input {
+    padding: 12px 14px;
+    border-radius: 12px;
+    border: 1px solid oklch(0.95 0.01 260 / 12%);
+    background: oklch(0.95 0.01 260 / 5%);
+    color: var(--ink);
+    font-size: 14px;
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .field input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px oklch(0.78 0.16 165 / 25%);
+  }
+  /* Progress */
+  .progress {
+    width: 240px;
+    height: 10px;
+    border-radius: 999px;
+    background: oklch(0.95 0.01 260 / 10%);
+    overflow: hidden;
+  }
+  .progress .fill {
+    width: 72%;
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, oklch(0.7 0.15 200), var(--accent));
+    animation: load 2.4s ease-out both;
+  }
+  @keyframes load {
+    from { width: 4%; }
+    to   { width: 72%; }
+  }
+  /* Details accordion */
+  details {
+    padding: 14px 16px;
+    border-radius: 14px;
+    background: oklch(0.95 0.01 260 / 4%);
+  }
+  summary {
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  summary::after { content: " ▾"; color: var(--muted); }
+  details p {
+    margin: 10px 0 0 0;
+    font-size: 13px;
+    line-height: 1.6;
+    color: var(--muted);
+  }
+  .chip {
+    display: inline-block;
+    padding: 6px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    color: oklch(0.16 0.05 165);
+    background: var(--accent);
+  }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <h2>Buttons</h2>
+    <div class="row wrap">
+      <div class="btn">Default</div>
+      <div class="btn accent">Accent</div>
+      <div class="btn danger">Delete</div>
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox" checked><span class="box"></span> Custom checkbox</label>
+    </div>
+    <div class="row">
+      <label class="check"><input type="checkbox"><span class="box"></span> Unchecked state</label>
+    </div>
+    <div class="row">
+      <label class="toggle"><input type="checkbox" checked><span class="pill"></span> Toggle</label>
+    </div>
+    <div class="row">
+      <span class="chip">:checked driven</span>
+      <span class="muted">pure CSS state, no JS</span>
+    </div>
+  </div>
+  <div class="panel">
+    <h2>Forms</h2>
+    <div class="field">
+      <label>Email</label>
+      <input type="text" placeholder="you@example.com">
+    </div>
+    <div class="field">
+      <label>Team</label>
+      <div class="segmented">
+        <input type="radio" name="team" checked><label>Design</label>
+        <input type="radio" name="team"><label>Eng</label>
+        <input type="radio" name="team"><label>Ops</label>
+      </div>
+    </div>
+    <div class="field">
+      <label>Progress</label>
+      <div class="progress"><div class="fill"></div></div>
+    </div>
+    <details>
+      <summary>What is velvet?</summary>
+      <p>An embeddable HTML/CSS engine for app UIs — flex, grid, transforms and
+      keyframes rendered on the GPU, no JavaScript required.</p>
+    </details>
+  </div>
+</body>
+</html>

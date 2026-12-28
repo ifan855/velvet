@@ -1,0 +1,233 @@
+//! SDL3 backend for Velvet: window + wgpu surface + input → engine, engine → GPU.
+//!
+//! The backend owns the frame loop: pump SDL events, tick the engine (which
+//! advances the animation clock and re-lays-out when dirty), record the Vello
+//! scene, render it to the swapchain and present. DPR-aware, Vulkan/Metal/GL.
+
+use velvet_core::Document;
+
+pub use velvet_core::UiEvent;
+
+/// Window configuration.
+#[derive(Debug, Clone)]
+pub struct WindowConfig {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    /// Initial HTML to load.
+    pub html: String,
+    pub dark: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        WindowConfig {
+            title: "velvet".to_string(),
+            width: 1024,
+            height: 720,
+            html: "<body><h1>velvet</h1></body>".to_string(),
+            dark: false,
+        }
+    }
+}
+
+/// Run the window loop until the window is closed. Blocks the calling thread.
+pub fn run_window(config: WindowConfig) -> Result<(), String> {
+    run_window_with(config, |_| {})
+}
+
+/// Run the window loop with a click callback.
+pub fn run_window_with(
+    config: WindowConfig,
+    mut on_events: impl FnMut(&[UiEvent]),
+) -> Result<(), String> {
+    run_window_with_events(config, |doc, events, _delta| {
+        let _ = doc;
+        if !events.is_empty() {
+            on_events(events);
+        }
+    })
+}
+
+/// Full-featured loop callback: engine + events + frame delta.
+pub fn run_window_with_events(
+    config: WindowConfig,
+    mut on_frame: impl FnMut(&mut Document, &[UiEvent], f64),
+) -> Result<(), String> {
+    let sdl = sdl3::init().map_err(|e| e.to_string())?;
+    let video = sdl.video().map_err(|e| e.to_string())?;
+    let mut event_pump = sdl.event_pump().map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "macos")]
+    let window = video
+        .window(&config.title, config.width, config.height)
+        .resizable()
+        .position_centered()
+        .vulkan()
+        .metal()
+        .build()
+        .map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "macos"))]
+    let window = video
+        .window(&config.title, config.width, config.height)
+        .resizable()
+        .position_centered()
+        .vulkan()
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let dpr = window.display_scale().max(1.0);
+
+    // wgpu surface from the SDL window (raw-window-handle; WindowHandles is
+    // the Send/Sync wrapper wgpu needs).
+    let handles = window.as_window_handles().map_err(|e| e.to_string())?;
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let surface = instance
+        .create_surface(handles)
+        .map_err(|e| e.to_string())?;
+
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .map_err(|e| e.to_string())?;
+
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("velvet-device"),
+        required_features: wgpu::Features::empty(),
+        required_limits: wgpu::Limits::default(),
+        experimental_features: wgpu::ExperimentalFeatures::default(),
+        memory_hints: wgpu::MemoryHints::default(),
+        trace: wgpu::Trace::Off,
+    }))
+    .map_err(|e| e.to_string())?;
+
+    let caps = surface.get_capabilities(&adapter);
+    let format = caps
+        .formats
+        .iter()
+        .copied()
+        .find(|f| f.is_srgb())
+        .unwrap_or(caps.formats[0]);
+
+    let mut size = window.size();
+    let configure = |surface: &wgpu::Surface, device: &wgpu::Device, size: (u32, u32)| {
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            color_space: wgpu::SurfaceColorSpace::Auto,
+            width: size.0.max(1),
+            height: size.1.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(device, &config);
+    };
+    configure(&surface, &device, size);
+
+    let mut renderer = vello::Renderer::new(
+        &device,
+        vello::RendererOptions {
+            use_cpu: false,
+            antialiasing_support: vello::AaSupport::all(),
+            num_init_threads: None,
+            pipeline_cache: None,
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    // Engine setup.
+    let mut doc = Document::new();
+    doc.set_theme(config.dark);
+    doc.set_viewport(size.0 as f32, size.1 as f32, dpr);
+    doc.set_html(&config.html);
+    doc.tick(0.0);
+
+    let mut scene = vello::Scene::new();
+    let start = std::time::Instant::now();
+    let mut last_frame = 0.0f64;
+
+    'main: loop {
+        let now = start.elapsed().as_secs_f64();
+        for event in event_pump.poll_iter() {
+            match event {
+                sdl3::event::Event::Quit { .. } => break 'main,
+                sdl3::event::Event::Window { win_event, .. } => {
+                    if let sdl3::event::WindowEvent::Resized(w, h) = win_event {
+                        size = window.size();
+                        let _ = (w, h);
+                        doc.set_viewport(size.0 as f32, size.1 as f32, dpr);
+                        configure(&surface, &device, size);
+                    }
+                }
+                sdl3::event::Event::MouseMotion { x, y, .. } => {
+                    doc.pointer_move(x, y);
+                }
+                sdl3::event::Event::MouseButtonDown { x, y, .. } => {
+                    doc.pointer_down(x, y);
+                }
+                sdl3::event::Event::MouseButtonUp { x, y, .. } => {
+                    let events = doc.pointer_up(x, y);
+                    on_frame(&mut doc, &events, now - last_frame);
+                }
+                sdl3::event::Event::MouseWheel { x, y, .. } => {
+                    let px = y as f32 * 40.0;
+                    let px_x = x as f32 * 40.0;
+                    let _ = doc.scroll(-1.0, -1.0, px_x, px);
+                    let _ = doc.scroll_root(px);
+                }
+                sdl3::event::Event::TextInput { text, .. } => {
+                    for ch in text.chars() {
+                        doc.key_input(ch);
+                    }
+                }
+                sdl3::event::Event::KeyDown {
+                    keycode: Some(kc),
+                    repeat,
+                    ..
+                } => {
+                    if !repeat && kc == sdl3::keyboard::Keycode::Backspace {
+                        doc.key_backspace();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Tick animations; repaint only when something changed.
+        let needs_repaint = doc.tick(now);
+        if needs_repaint {
+            scene.reset();
+            doc.render(&mut scene);
+
+            let surface_tex = match surface.get_current_texture() {
+                wgpu::CurrentSurfaceTexture::Success(t) => t,
+                wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+                _ => {
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                    continue;
+                }
+            };
+            let view = surface_tex
+                .texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let frame = vello::RenderParams {
+                base_color: peniko::Color::from_rgba8(255, 255, 255, 255),
+                width: size.0.max(1),
+                height: size.1.max(1),
+                antialiasing_method: vello::AaConfig::Area,
+            };
+            renderer
+                .render_to_texture(&device, &queue, &scene, &view, &frame)
+                .map_err(|e| e.to_string())?;
+            queue.present(surface_tex);
+            last_frame = now;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    Ok(())
+}

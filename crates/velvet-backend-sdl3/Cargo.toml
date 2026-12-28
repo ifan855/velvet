@@ -1,0 +1,15 @@
+[package]
+name = "velvet-backend-sdl3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vello = "0.12.1"
+peniko = "0.6.1"
+log = "0.4.35"
+pollster = "1.0.3"
+sdl3 = { version = "0.24.0", features = ["raw-window-handle"] }
+velvet-core = { version = "0.1.0", path = "../velvet-core" }
+wgpu = "30.0.2"
