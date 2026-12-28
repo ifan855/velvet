@@ -36,7 +36,11 @@ fn render_png(doc: &mut Document, w: u32, h: u32, path: &str) {
     doc.render(&mut scene);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: None,
-        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        size: wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
@@ -53,7 +57,9 @@ fn render_png(doc: &mut Document, w: u32, h: u32, path: &str) {
         height: h,
         antialiasing_method: vello::AaConfig::Area,
     };
-    renderer.render_to_texture(&device, &queue, &scene, &view, &params).unwrap();
+    renderer
+        .render_to_texture(&device, &queue, &scene, &view, &params)
+        .unwrap();
     let bpr = (w * 4).div_ceil(256) * 256;
     let buf = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -72,14 +78,21 @@ fn render_png(doc: &mut Document, w: u32, h: u32, path: &str) {
                 rows_per_image: None,
             },
         },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        },
     );
     queue.submit([enc.finish()]);
     let slice = buf.slice(..);
     pollster::block_on(async {
         slice.map_async(wgpu::MapMode::Read, |_| {});
         device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
             .unwrap();
     });
     let data = slice.get_mapped_range().unwrap().to_vec();
@@ -89,7 +102,10 @@ fn render_png(doc: &mut Document, w: u32, h: u32, path: &str) {
         let s = (row * bpr) as usize;
         px.extend_from_slice(&data[s..s + (w * 4) as usize]);
     }
-    image::RgbaImage::from_raw(w, h, px).unwrap().save(path).unwrap();
+    image::RgbaImage::from_raw(w, h, px)
+        .unwrap()
+        .save(path)
+        .unwrap();
     println!("saved {}", path);
 }
 
