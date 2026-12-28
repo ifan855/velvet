@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# Build SDL3 from the vendored source instead of linking the system library.
+# Used in CI (headless Linux, Android NDK); users normally install SDL3.
+bundled = ["sdl3/build-from-source", "sdl3/build-from-source-unix-console"]
+
 [dependencies]
 vello = "0.12.1"
 peniko = "0.6.1"
