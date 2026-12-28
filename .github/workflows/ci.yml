@@ -34,7 +34,8 @@ jobs:
       - name: Install lavapipe
         run: |
           sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
-          echo "VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json" >> $GITHUB_ENV
+          ls /usr/share/vulkan/icd.d/ || true
+          vulkaninfo --summary 2>&1 | head -20 || true
 
       - name: Format
         run: cargo fmt --all --check
