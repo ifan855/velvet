@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/velvet-core", "crates/velvet-backend-sdl3", "crates/velvet"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ifan855/velvet"
+
+[workspace.dependencies]
+velvet-core = { path = "crates/velvet-core" }
+velvet-backend-sdl3 = { path = "crates/velvet-backend-sdl3" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = false
+
+# Keep artifacts small: debug info is not needed for our test flows and the
+# GPU stack (wgpu/vello) is huge with it.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package.vello]
+opt-level = 2
