@@ -92,7 +92,9 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
                    ctx: Option<&mut LeafMeta>,
                    _style: &Style|
      -> LayoutOutput {
-        if input.run_mode != RunMode::PerformLayout {
+        // ComputeSize is taffy's content-sizing pass (flex-basis/grid track
+        // resolution) — it must measure too; only hidden layout skips.
+        if input.run_mode == RunMode::PerformHiddenLayout {
             return LayoutOutput::HIDDEN;
         }
         let meta = match ctx {

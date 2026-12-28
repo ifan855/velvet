@@ -7,14 +7,14 @@ repository.workspace = true
 
 [dependencies]
 cssparser = "0.38.0"
-fontique = "0.14.0"
+fontique = { version = "0.14.0", default-features = false, features = ["std"] }
 html5ever = "0.40.1"
 image = "0.25.10"
 kurbo = "0.13.2"
 log = "0.4.35"
 markup5ever = "0.40.0"
 parlance = "0.1.2"
-parley = "0.14.0"
+parley = { version = "0.14.0", default-features = false, features = ["std", "complex-scripts"] }
 peniko = "0.6.1"
 precomputed-hash = "0.1.1"
 selectors = "0.44.0"
