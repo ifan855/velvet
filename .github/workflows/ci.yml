@@ -52,7 +52,7 @@ jobs:
         run: cargo test -p velvet-core
 
       - name: Golden render tests
-        run: cargo test -p velvet --test golden
+        run: cargo test -p velvet --test golden --features velvet-backend-sdl3/bundled
         env:
           SDL_UNIX_CONSOLE_BUILD: "ON"
 
