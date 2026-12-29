@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# `cdylib` produces the shared object the Android CI job uploads
+# (libvelvet_backend_sdl3.so); `rlib` keeps the backend usable as a normal
+# dependency by the demo crate and tests.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [features]
 default = []
 # Build SDL3 from the vendored source instead of linking the system library.
