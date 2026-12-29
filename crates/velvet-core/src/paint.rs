@@ -24,7 +24,6 @@ pub struct PaintCx<'a> {
     pub images: &'a HashMap<String, peniko::ImageBrush>,
     pub scroll_offsets: &'a HashMap<NodeId, (f32, f32)>,
     pub viewport: (f32, f32),
-    pub dpr_scale: f32,
     /// Form control values (input text, select selection, range/progress).
     pub values: &'a HashMap<NodeId, String>,
     /// User-action + control states (:checked, :disabled, focus...).
@@ -1038,7 +1037,7 @@ fn paint_form_control(
                     let tw = if value.is_empty() {
                         0.0
                     } else {
-                        tlayout.width() / cx.dpr_scale.max(1.0)
+                        tlayout.width()
                     };
                     let caret_h = line_h.max(style.font_size * 1.1);
                     let cxp = (bx + style.padding[3].resolve(geom.w) as f64 + tw as f64)

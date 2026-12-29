@@ -193,6 +193,9 @@ pub fn run_window_with_events(
         .ok_or_else(|| "no non-sRGB 8-bit surface format offered".to_string())?;
 
     let mut size = window.size();
+    // The swapchain and the vello target are device-sized; the engine
+    // viewport is CSS px (`window.size()` in SDL3 = points = CSS px).
+    let mut size_px = window.size_in_pixels();
     let configure = |surface: &wgpu::Surface, device: &wgpu::Device, size: (u32, u32)| {
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -207,9 +210,9 @@ pub fn run_window_with_events(
         };
         surface.configure(device, &config);
     };
-    configure(&surface, &device, size);
+    configure(&surface, &device, size_px);
 
-    let (mut _target, mut target_view) = create_target(&device, size);
+    let (mut _target, mut target_view) = create_target(&device, size_px);
     let blitter = wgpu::util::TextureBlitter::new(&device, format);
 
     let mut renderer = vello::Renderer::new(
@@ -244,10 +247,11 @@ pub fn run_window_with_events(
                 sdl3::event::Event::Window { win_event, .. } => {
                     if let sdl3::event::WindowEvent::Resized(w, h) = win_event {
                         size = window.size();
+                        size_px = window.size_in_pixels();
                         let _ = (w, h);
                         doc.set_viewport(size.0 as f32, size.1 as f32, dpr);
-                        configure(&surface, &device, size);
-                        (_target, target_view) = create_target(&device, size);
+                        configure(&surface, &device, size_px);
+                        (_target, target_view) = create_target(&device, size_px);
                     }
                 }
                 sdl3::event::Event::MouseMotion { x, y, .. } => {
@@ -305,6 +309,19 @@ pub fn run_window_with_events(
         if needs_repaint {
             scene.reset();
             doc.render(&mut scene);
+            // The scene is authored in CSS px; scale it into the
+            // device-pixel target (identity at dpr 1).
+            let scaled;
+            let render_scene: &vello::Scene = if (dpr - 1.0).abs() > f32::EPSILON {
+                scaled = {
+                    let mut s = vello::Scene::new();
+                    s.append(&scene, Some(peniko::kurbo::Affine::scale(dpr as f64)));
+                    s
+                };
+                &scaled
+            } else {
+                &scene
+            };
 
             let surface_tex = match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(t) => t,
@@ -319,12 +336,12 @@ pub fn run_window_with_events(
                 .create_view(&wgpu::TextureViewDescriptor::default());
             let frame = vello::RenderParams {
                 base_color: peniko::Color::from_rgba8(255, 255, 255, 255),
-                width: size.0.max(1),
-                height: size.1.max(1),
+                width: size_px.0.max(1),
+                height: size_px.1.max(1),
                 antialiasing_method: vello::AaConfig::Area,
             };
             renderer
-                .render_to_texture(&device, &queue, &scene, &target_view, &frame)
+                .render_to_texture(&device, &queue, render_scene, &target_view, &frame)
                 .map_err(|e| e.to_string())?;
             // Blit the rendered frame onto the swapchain (separate pass;
             // Vello already submitted its compute work to the same queue).

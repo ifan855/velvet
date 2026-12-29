@@ -70,7 +70,6 @@ pub struct LayoutInputCx<'a> {
     pub text: &'a mut TextEngine,
     pub viewport_w: f32,
     pub viewport_h: f32,
-    pub dpr_scale: f32,
     pub image_sizes: &'a HashMap<String, (f32, f32)>,
     /// Open `<details>` elements (non-summary children are skipped when closed).
     pub details_open: &'a HashSet<NodeId>,
@@ -91,7 +90,6 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
     let dom: &crate::dom::Dom = cx.dom;
     let styles: &HashMap<NodeId, ComputedStyle> = cx.styles;
     let text_engine: &mut TextEngine = cx.text;
-    let scale = cx.dpr_scale;
 
     let measure = |input: LayoutInput,
                    _node: TaffyNodeId,
@@ -128,10 +126,13 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
                     AvailableSpace::MaxContent => None,
                     AvailableSpace::MinContent => Some(0.0),
                 };
-                let layout =
-                    text_engine.build_layout_runs(&cs, &runs, scale, max_w.map(|w| w / scale));
-                let h = layout.height() / scale;
-                let w = layout.width() / scale;
+                // Text is measured at scale 1.0: taffy space, the scene and
+                // the text layouts all share CSS px units (the backend scales
+                // the scene by the device DPR at render time). The wrap
+                // constraint `max_w` is passed through in the same units.
+                let layout = text_engine.build_layout_runs(&cs, &runs, 1.0, max_w);
+                let h = layout.height();
+                let w = layout.width();
                 let baseline = first_baseline(&layout).unwrap_or(h);
                 LayoutOutput::from_sizes_and_baselines(
                     Size {
@@ -231,26 +232,32 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
                 let pieces = collect_inline_pieces(cx.dom, &run, cs.white_space);
                 let (_, runs) = pieces_to_runs(&pieces, cx.styles);
                 if !runs.is_empty() {
-                    let max_adv = (avail_w / cx.dpr_scale).max(0.0);
+                    // `avail_w` and the wrap constraint are both in CSS px:
+                    // text layouts are built at scale 1.0 (scene units are CSS
+                    // px; the backend scales the scene by the device DPR at
+                    // render time), so the measured width must not be divided
+                    // by the DPR here — doing so shrank every text leaf by the
+                    // DPR factor (with a feedback loop across measure passes),
+                    // wrapping text far too early and overlapping the page.
+                    let max_adv = avail_w.max(0.0);
                     let single_line = matches!(
                         cs.white_space,
                         crate::style::WhiteSpace::Nowrap | crate::style::WhiteSpace::Pre
                     );
                     let tlayout = if cs.text_overflow_ellipsis && single_line {
-                        cx.text
-                            .build_layout_runs_ellipsis(&cs, &runs, cx.dpr_scale, max_adv)
+                        cx.text.build_layout_runs_ellipsis(&cs, &runs, 1.0, max_adv)
                     } else {
-                        cx.text
-                            .build_layout_runs(&cs, &runs, cx.dpr_scale, Some(max_adv))
+                        cx.text.build_layout_runs(&cs, &runs, 1.0, Some(max_adv))
                     };
                     let clamp = cs.line_clamp;
-                    // Text starts inside the element's padding.
-                    let pad_l = cs.padding[3].resolve(cl.size.width);
-                    let pad_t = cs.padding[0].resolve(cl.size.width);
                     paragraphs.push(ParagraphPaint {
                         owner,
                         layout: tlayout,
-                        pos: (cx_ + pad_l, cy_ + pad_t),
+                        // Paragraph leaves own no padding of their own (see the
+                        // leaf style in `build_subtree`): the owning
+                        // container's padding is already reflected in the
+                        // leaf's laid-out location.
+                        pos: (cx_, cy_),
                         clamp,
                     });
                 }
@@ -554,6 +561,15 @@ fn build_subtree(
             ChildSpec::Paragraph(run, owner_style) => {
                 let mut st = to_taffy_style(owner_style, basis, false);
                 st.display = taffy::Display::Block;
+                // The leaf IS the container's inline content, not a box of its
+                // own: box spacing (margin/padding/border) belongs to the
+                // owning container, which taffy already applies when it places
+                // the leaf inside the content box. Keeping the owner's box
+                // spacing here would apply it twice (e.g. a padded paragraph's
+                // text shifted by its padding twice).
+                st.margin = Rect::zero();
+                st.padding = Rect::zero();
+                st.border = Rect::zero();
                 let tn = tree
                     .new_leaf_with_context(
                         st,

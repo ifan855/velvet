@@ -258,6 +258,13 @@ impl Document {
 
     // -- environment -------------------------------------------------------
 
+    /// Set the viewport size and device pixel ratio.
+    ///
+    /// `w`/`h` are in **CSS pixels**; `dpr` is the device pixel ratio the
+    /// embedder renders the scene at. The engine's scenes are authored in CSS
+    /// px (layout, text, hit-testing all share that unit); the embedder scales
+    /// the scene by `dpr` when rendering it into the device-sized target.
+    /// `dpr` also feeds `@media` resolution (e.g. `-webkit-device-pixel-ratio`).
     pub fn set_viewport(&mut self, w: f32, h: f32, dpr: f32) {
         if self.viewport != (w, h) || self.dpr != dpr {
             self.viewport = (w, h);
@@ -517,13 +524,12 @@ impl Document {
             text: &mut self.text,
             viewport_w: self.viewport.0,
             viewport_h: self.viewport.1,
-            dpr_scale: self.dpr,
             image_sizes: &image_sizes,
             details_open: &self.details_open,
         };
         let mut result = layout::layout_document(&mut cx);
-        // ::before/::after pseudo paragraphs.
-        let dpr = self.dpr;
+        // ::before/::after pseudo paragraphs. Text layouts are built at scale
+        // 1.0: scene units are CSS px (the backend scales by the device DPR).
         let pseudo_pairs: Vec<(NodeId, Pseudo)> = self.pseudo_styles.keys().copied().collect();
         for (node, pseudo) in pseudo_pairs {
             let pstyle = self.pseudo_styles[&(node, pseudo)].clone();
@@ -539,14 +545,14 @@ impl Document {
             let w = geom.w - pstyle.padding[3].resolve(geom.w) - pstyle.padding[1].resolve(geom.w);
             let tlayout = self
                 .text
-                .build_layout(&content, &pstyle, dpr, Some(w.max(1.0)));
+                .build_layout(&content, &pstyle, 1.0, Some(w.max(1.0)));
             let pos = match pseudo {
                 Pseudo::Before => (
                     geom.x + pstyle.padding[3].resolve(geom.w),
                     geom.y + pstyle.padding[0].resolve(geom.w),
                 ),
                 _ => {
-                    let h = tlayout.height() / dpr;
+                    let h = tlayout.height();
                     (
                         geom.x + pstyle.padding[3].resolve(geom.w),
                         geom.y + geom.h - pstyle.padding[2].resolve(geom.w) - h,
@@ -561,7 +567,6 @@ impl Document {
             });
         }
         // List markers: bullets / decimal numbers for <li> items.
-        let dpr = self.dpr;
         let mut li_items: Vec<(NodeId, usize)> = Vec::new();
         for el in self.dom.descendants(self.dom.document) {
             if self.dom.node(el).tag() == "li" {
@@ -597,8 +602,8 @@ impl Document {
                 crate::values::ListStyle::Square => "▪".to_string(),
                 _ => "•".to_string(),
             };
-            let mlayout = self.text.build_layout(&marker, &style, dpr, None);
-            let mw = mlayout.width() / dpr;
+            let mlayout = self.text.build_layout(&marker, &style, 1.0, None);
+            let mw = mlayout.width();
             let pos = (
                 (geom.x - mw - style.font_size * 0.35).max(0.0),
                 geom.y
@@ -665,11 +670,9 @@ impl Document {
                         s.color = peniko::Color::from_rgba8(0x9c, 0xa3, 0xaf, 0xff);
                         s
                     });
-                self.text
-                    .build_layout(ph, &ph_style, self.dpr, Some(content_w))
+                self.text.build_layout(ph, &ph_style, 1.0, Some(content_w))
             } else {
-                self.text
-                    .build_layout(&value, &style, self.dpr, Some(content_w))
+                self.text.build_layout(&value, &style, 1.0, Some(content_w))
             };
             result.control_text.insert(node, layout);
         }
@@ -691,7 +694,6 @@ impl Document {
             images: &self.images,
             scroll_offsets: &self.scroll_offsets,
             viewport: self.viewport,
-            dpr_scale: self.dpr,
             values: &self.values,
             states: &self.states,
             focus,
@@ -933,7 +935,7 @@ impl Document {
                 let layout = self.text.build_layout(
                     &label,
                     &select_style,
-                    self.dpr,
+                    1.0,
                     Some((geom.w - 24.0).max(40.0)),
                 );
                 out.push((o, label, layout));

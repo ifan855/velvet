@@ -1138,15 +1138,6 @@ fn cascade_element(
         });
     }
     matched.sort_by_key(cascade_sort_key);
-    eprintln!(
-        "CASCADE node={} matched={} first={}",
-        node,
-        matched.len(),
-        matched
-            .first()
-            .map(|m| m.decl.prop.name().to_string() + ":" + m.decl.raw.as_ref())
-            .unwrap_or_default()
-    );
 
     // Custom properties first (substitution for the rest of this element).
     for m in &matched {
