@@ -40,7 +40,7 @@ mod android {
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use jni::objects::{JObject, JString, JValue};
     use jni::refs::Reference;
-    use jni::{Env, JavaVM};
+    use jni::{jni_sig, jni_str, Env, JavaVM};
     use raw_window_handle::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
