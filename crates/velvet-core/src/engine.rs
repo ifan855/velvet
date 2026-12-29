@@ -42,9 +42,17 @@ pub enum EventPhase {
 
 #[derive(Debug, Clone)]
 pub enum EventKind {
-    Click { x: f32, y: f32, value: Option<String> },
-    Input { value: String },
-    Change { value: String },
+    Click {
+        x: f32,
+        y: f32,
+        value: Option<String>,
+    },
+    Input {
+        value: String,
+    },
+    Change {
+        value: String,
+    },
 }
 
 /// A dispatched event walking the tree through capture → target → bubble.
@@ -205,7 +213,10 @@ impl Document {
         let sheet = parse_stylesheet(css, 1000);
         // @import: synchronous resolution through the embedder asset loader.
         let mut rules = sheet.rules;
-        if rules.iter().any(|r| matches!(r, crate::css::Rule::Import(_))) {
+        if rules
+            .iter()
+            .any(|r| matches!(r, crate::css::Rule::Import(_)))
+        {
             let mut resolved: Vec<crate::css::Rule> = Vec::new();
             resolve_imports(rules, &self.asset_loader, &mut resolved, 0);
             rules = resolved;
@@ -306,12 +317,7 @@ impl Document {
         let mut wanted: Vec<String> = Vec::new();
         for el in self.dom.descendants(self.dom.document) {
             if self.dom.node(el).tag() == "img" {
-                if let Some(src) = self
-                    .dom
-                    .node(el)
-                    .element()
-                    .and_then(|e| e.attr("src"))
-                {
+                if let Some(src) = self.dom.node(el).element().and_then(|e| e.attr("src")) {
                     if !src.is_empty() && !self.images.contains_key(src) {
                         wanted.push(src.to_string());
                     }
@@ -342,10 +348,7 @@ impl Document {
         wanted.sort();
         wanted.dedup();
         for url in wanted {
-            let bytes = self
-                .asset_loader
-                .as_ref()
-                .and_then(|l| l(&url));
+            let bytes = self.asset_loader.as_ref().and_then(|l| l(&url));
             if let Some(bytes) = bytes {
                 self.register_image(&url, &bytes);
             }
@@ -455,10 +458,12 @@ impl Document {
         for (node, a) in &self.timeline.anims {
             if let Some(style) = out.get_mut(node) {
                 for prop in animated_props(a) {
-                    if let Some(v) =
-                        self.timeline
-                            .anim_value(a, &prop, self.now, Some(self.styles.get(node).unwrap_or(style)))
-                    {
+                    if let Some(v) = self.timeline.anim_value(
+                        a,
+                        &prop,
+                        self.now,
+                        Some(self.styles.get(node).unwrap_or(style)),
+                    ) {
                         crate::anim::apply_prop(style, &prop, &v);
                     }
                 }
@@ -592,9 +597,7 @@ impl Document {
                 crate::values::ListStyle::Square => "▪".to_string(),
                 _ => "•".to_string(),
             };
-            let mlayout = self
-                .text
-                .build_layout(&marker, &style, dpr, None);
+            let mlayout = self.text.build_layout(&marker, &style, dpr, None);
             let mw = mlayout.width() / dpr;
             let pos = (
                 (geom.x - mw - style.font_size * 0.35).max(0.0),
@@ -641,8 +644,8 @@ impl Document {
                 continue;
             };
             let value = self.values.get(&node).cloned().unwrap_or_default();
-            let content_w = (w - style.padding[3].resolve(w) - style.padding[1].resolve(w))
-                .max(8.0);
+            let content_w =
+                (w - style.padding[3].resolve(w) - style.padding[1].resolve(w)).max(8.0);
             let layout = if value.is_empty() && tag == "input" {
                 let ph = self
                     .dom
@@ -678,11 +681,7 @@ impl Document {
     pub fn render(&mut self, scene: &mut vello::Scene) {
         self.ensure_layout();
         let styles_map = self.effective_styles();
-        let focus = self
-            .states
-            .iter()
-            .find(|(_, s)| s.focus)
-            .map(|(n, _)| *n);
+        let focus = self.states.iter().find(|(_, s)| s.focus).map(|(n, _)| *n);
         let layout = self.layout.as_ref().unwrap();
         let cx = PaintCx {
             dom: &self.dom,
@@ -702,19 +701,16 @@ impl Document {
         paint(&cx, scene, &mut hit);
         // Select popup overlay paints above everything.
         if let Some(popup) = &self.popup {
-            let selected = self
-                .dom
-                .element_children(popup.select)
-                .find(|c| {
-                    let label = self
-                        .dom
-                        .node(*c)
-                        .element()
-                        .and_then(|e| e.attr("value"))
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| self.dom.text_content(*c).trim().to_string());
-                    self.values.get(&popup.select) == Some(&label)
-                });
+            let selected = self.dom.element_children(popup.select).find(|c| {
+                let label = self
+                    .dom
+                    .node(*c)
+                    .element()
+                    .and_then(|e| e.attr("value"))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| self.dom.text_content(*c).trim().to_string());
+                self.values.get(&popup.select) == Some(&label)
+            });
             paint_popup(&cx, scene, popup, selected, &mut hit);
         }
         self.hit_boxes = hit;
@@ -821,7 +817,9 @@ impl Document {
                     self.dirty_style = true;
                     let value = self.values.get(&popup.select).cloned();
                     self.dispatch_event(
-                        EventKind::Change { value: value.unwrap_or_default() },
+                        EventKind::Change {
+                            value: value.unwrap_or_default(),
+                        },
                         popup.select,
                     );
                     return events;
@@ -932,9 +930,12 @@ impl Document {
                     .and_then(|e| e.attr("value"))
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| self.dom.text_content(o).trim().to_string());
-                let layout = self
-                    .text
-                    .build_layout(&label, &select_style, self.dpr, Some((geom.w - 24.0).max(40.0)));
+                let layout = self.text.build_layout(
+                    &label,
+                    &select_style,
+                    self.dpr,
+                    Some((geom.w - 24.0).max(40.0)),
+                );
                 out.push((o, label, layout));
             }
             out
@@ -946,8 +947,7 @@ impl Document {
         let height = (options.len() as f64 * row_h).min(self.viewport.1 as f64 * 0.6);
         let width = (geom.w as f64).max(120.0);
         let x = (geom.x as f64).clamp(0.0, ((self.viewport.0 as f64) - width).max(0.0));
-        let y = ((geom.y + geom.h) as f64)
-            .min(((self.viewport.1 as f64) - height).max(0.0));
+        let y = ((geom.y + geom.h) as f64).min(((self.viewport.1 as f64) - height).max(0.0));
         self.popup = Some(PopupState {
             select,
             options,

@@ -56,7 +56,6 @@ fn update_cursor(doc: &Document, _x: f32, _y: f32) {
         VCursor::NotAllowed => Some(SystemCursor::No),
         VCursor::None => None,
         VCursor::Default => Some(SystemCursor::Arrow),
-
     };
     let mut guard = match CURRENT.lock() {
         Ok(g) => g,

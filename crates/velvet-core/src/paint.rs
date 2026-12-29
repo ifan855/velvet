@@ -8,8 +8,7 @@ use crate::layout::{BoxGeometry, LayoutResult, ParagraphPaint};
 use crate::style::{ComputedStyle, Display, ElementState, Overflow, Position};
 use crate::text::TextBrush;
 use crate::values::{
-    BackgroundImage, BgDim, BgRepeat, BgSize, ClipPath, GradientDesc,
-    GradientKind, LenPct,
+    BackgroundImage, BgDim, BgRepeat, BgSize, ClipPath, GradientDesc, GradientKind, LenPct,
 };
 use kurbo::{Affine, Rect, RoundedRect, Shape};
 use peniko::color::DynamicColor;
@@ -210,9 +209,9 @@ fn paint_node(
 }
 
 fn is_zero_inset(t: &LenPct, r: &LenPct, b: &LenPct, l: &LenPct) -> bool {
-    [t, r, b, l].iter().all(|v| {
-        matches!(v, LenPct::Px(0.0) | LenPct::Pct(0.0))
-    })
+    [t, r, b, l]
+        .iter()
+        .all(|v| matches!(v, LenPct::Px(0.0) | LenPct::Pct(0.0)))
 }
 
 /// Split children into (negative z, in-flow/auto, positive z) paint passes.
@@ -285,47 +284,47 @@ pub fn draw_paragraph(
     let styles = para.layout.styles();
 
     // Text shadows: draw offset copies beneath the text (hard shadow, no blur).
-    let draw_runs = |scene: &mut vello::Scene, brush_override: Option<peniko::Color>, dx: f64, dy: f64| {
-        let shadow_base = base
-            * Affine::translate((dx, dy));
-        let mut line_no = 0u32;
-        for line in para.layout.lines() {
-            if para.clamp > 0 && line_no >= para.clamp {
-                break;
-            }
-            for item in line.items() {
-                if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                    let run = glyph_run.run();
-                    let style_idx = glyph_run.style_index() as usize;
-                    let brush = brush_override.unwrap_or_else(|| {
-                        styles
-                            .get(style_idx)
-                            .map(|s| s.brush.0)
-                            .unwrap_or(peniko::Color::from_rgba8(0, 0, 0, 255))
-                    });
-                    let sk = styles.get(style_idx).and_then(|s| s.strikethrough.clone());
-                    let un = styles.get(style_idx).and_then(|s| s.underline.clone());
-                    let baseline = glyph_run.baseline();
-                    draw_decoration(scene, run, baseline, sk, shadow_base, true);
-                    draw_decoration(scene, run, baseline, un, shadow_base, false);
-                    scene
-                        .draw_glyphs(run.font())
-                        .transform(shadow_base)
-                        .font_size(run.font_size())
-                        .brush(&brush)
-                        .draw(
-                            peniko::Fill::NonZero,
-                            glyph_run.positioned_glyphs().map(|g| vello::Glyph {
-                                id: g.id,
-                                x: g.x,
-                                y: g.y,
-                            }),
-                        );
+    let draw_runs =
+        |scene: &mut vello::Scene, brush_override: Option<peniko::Color>, dx: f64, dy: f64| {
+            let shadow_base = base * Affine::translate((dx, dy));
+            let mut line_no = 0u32;
+            for line in para.layout.lines() {
+                if para.clamp > 0 && line_no >= para.clamp {
+                    break;
                 }
+                for item in line.items() {
+                    if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                        let run = glyph_run.run();
+                        let style_idx = glyph_run.style_index() as usize;
+                        let brush = brush_override.unwrap_or_else(|| {
+                            styles
+                                .get(style_idx)
+                                .map(|s| s.brush.0)
+                                .unwrap_or(peniko::Color::from_rgba8(0, 0, 0, 255))
+                        });
+                        let sk = styles.get(style_idx).and_then(|s| s.strikethrough.clone());
+                        let un = styles.get(style_idx).and_then(|s| s.underline.clone());
+                        let baseline = glyph_run.baseline();
+                        draw_decoration(scene, run, baseline, sk, shadow_base, true);
+                        draw_decoration(scene, run, baseline, un, shadow_base, false);
+                        scene
+                            .draw_glyphs(run.font())
+                            .transform(shadow_base)
+                            .font_size(run.font_size())
+                            .brush(&brush)
+                            .draw(
+                                peniko::Fill::NonZero,
+                                glyph_run.positioned_glyphs().map(|g| vello::Glyph {
+                                    id: g.id,
+                                    x: g.x,
+                                    y: g.y,
+                                }),
+                            );
+                    }
+                }
+                line_no += 1;
             }
-            line_no += 1;
-        }
-    };
+        };
 
     for sh in &owner_style.text_shadows {
         draw_runs(scene, Some(sh.color), sh.x as f64, sh.y as f64);
@@ -359,19 +358,8 @@ fn draw_decoration(
         return;
     }
     let top = baseline + offset;
-    let rect = Rect::new(
-        0.0,
-        (top) as f64,
-        advance,
-        (top + size) as f64,
-    );
-    scene.fill(
-        peniko::Fill::NonZero,
-        base,
-        dec.brush.0,
-        None,
-        &rect,
-    );
+    let rect = Rect::new(0.0, (top) as f64, advance, (top + size) as f64);
+    scene.fill(peniko::Fill::NonZero, base, dec.brush.0, None, &rect);
 }
 
 /// `overline` is drawn above the first line (parley has no overline style).
@@ -399,7 +387,13 @@ fn draw_overline(
         metrics.advance as f64,
         (y + thickness) as f64,
     );
-    scene.fill(peniko::Fill::NonZero, base, owner_style.underline_color, None, &rect);
+    scene.fill(
+        peniko::Fill::NonZero,
+        base,
+        owner_style.underline_color,
+        None,
+        &rect,
+    );
 }
 
 #[allow(clippy::too_many_lines)]
@@ -482,7 +476,13 @@ fn paint_box_visuals(
                 transform,
                 &inner.bounding_box(),
             );
-            scene.fill(peniko::Fill::NonZero, transform, peniko::Color::BLACK, None, &inner);
+            scene.fill(
+                peniko::Fill::NonZero,
+                transform,
+                peniko::Color::BLACK,
+                None,
+                &inner,
+            );
             scene.pop_layer();
         }
         scene.pop_layer();
@@ -498,7 +498,9 @@ fn paint_box_visuals(
                 paint_gradient(scene, g, geom, radius, transform, scroll);
             }
             Some(BackgroundImage::Url(url)) => {
-                paint_bg_image(cx, scene, style, geom, radius, transform, scroll, layer, url);
+                paint_bg_image(
+                    cx, scene, style, geom, radius, transform, scroll, layer, url,
+                );
             }
             None => {}
         }
@@ -545,12 +547,7 @@ fn paint_box_visuals(
     if style.outline_width > 0.0 {
         let color = style.outline_color.unwrap_or(style.color);
         let off = style.outline_offset as f64 + style.outline_width as f64 / 2.0;
-        let outer = Rect::new(
-            rect.x0 - off,
-            rect.y0 - off,
-            rect.x1 + off,
-            rect.y1 + off,
-        );
+        let outer = Rect::new(rect.x0 - off, rect.y0 - off, rect.x1 + off, rect.y1 + off);
         scene.stroke(
             &kurbo::Stroke::new(style.outline_width as f64),
             transform,
@@ -631,7 +628,12 @@ fn paint_bg_image(
 
     // Tile within the padding box, clipped by the rounded rect.
     let rr = RoundedRect::from_rect(
-        Rect::new(px as f64, py as f64, (px + area_w) as f64, (py + area_h) as f64),
+        Rect::new(
+            px as f64,
+            py as f64,
+            (px + area_w) as f64,
+            (py + area_h) as f64,
+        ),
         (radius.max(0.0)) as f64,
     );
     scene.push_clip_layer(peniko::Fill::NonZero, transform, &rr);
@@ -806,9 +808,9 @@ fn paint_form_control(
     let state = cx.states.get(&node);
     let checked = state.map(|s| s.checked).unwrap_or(false);
     let focused = cx.focus == Some(node);
-    let accent = style.accent_color.unwrap_or(peniko::Color::from_rgba8(
-        0x3b, 0x82, 0xf6, 0xff,
-    ));
+    let accent = style
+        .accent_color
+        .unwrap_or(peniko::Color::from_rgba8(0x3b, 0x82, 0xf6, 0xff));
     let bx = (geom.x + frame.scroll.0) as f64;
     let by = (geom.y + frame.scroll.1) as f64;
     let w = geom.w as f64;
@@ -827,7 +829,11 @@ fn paint_form_control(
             scene.fill(
                 peniko::Fill::NonZero,
                 transform,
-                if checked { accent } else { peniko::Color::from_rgba8(255, 255, 255, 255) },
+                if checked {
+                    accent
+                } else {
+                    peniko::Color::from_rgba8(255, 255, 255, 255)
+                },
                 None,
                 &r,
             );
@@ -863,7 +869,11 @@ fn paint_form_control(
             scene.fill(
                 peniko::Fill::NonZero,
                 transform,
-                if checked { accent } else { peniko::Color::from_rgba8(255, 255, 255, 255) },
+                if checked {
+                    accent
+                } else {
+                    peniko::Color::from_rgba8(255, 255, 255, 255)
+                },
                 None,
                 &ring,
             );
@@ -926,13 +936,7 @@ fn paint_form_control(
                 None,
                 &thumb,
             );
-            scene.stroke(
-                &kurbo::Stroke::new(1.0),
-                transform,
-                accent,
-                None,
-                &thumb,
-            );
+            scene.stroke(&kurbo::Stroke::new(1.0), transform, accent, None, &thumb);
         }
         ("progress", _) => {
             if style.appearance_none {
@@ -944,11 +948,13 @@ fn paint_form_control(
                 .get(&node)
                 .and_then(|v| v.parse::<f32>().ok())
                 .unwrap_or(0.0);
-            let frac = if max > 0.0 { (val / max).clamp(0.0, 1.0) } else { 0.0 };
-            let track = RoundedRect::from_rect(
-                Rect::new(bx, by, bx + w, by + h),
-                (h / 2.0).max(1.0),
-            );
+            let frac = if max > 0.0 {
+                (val / max).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let track =
+                RoundedRect::from_rect(Rect::new(bx, by, bx + w, by + h), (h / 2.0).max(1.0));
             scene.fill(
                 peniko::Fill::NonZero,
                 transform,
@@ -1046,9 +1052,7 @@ fn paint_form_control(
                             (cxp, by + style.padding[0].resolve(geom.w) as f64 + 1.0),
                             (
                                 cxp,
-                                by + style.padding[0].resolve(geom.w) as f64
-                                    + 1.0
-                                    + caret_h as f64,
+                                by + style.padding[0].resolve(geom.w) as f64 + 1.0 + caret_h as f64,
                             ),
                         ),
                     );
@@ -1127,6 +1131,9 @@ pub fn paint_popup(
         };
         para.pos.1 = para.pos.1.max((row.y0 + 3.0) as f32);
         draw_paragraph(scene, &para, Affine::IDENTITY, &st);
-        hit.push(HitBox { node: *node, rect: row });
+        hit.push(HitBox {
+            node: *node,
+            rect: row,
+        });
     }
 }

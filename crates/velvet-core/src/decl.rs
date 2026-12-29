@@ -50,8 +50,7 @@ pub fn parse_math_fn(input: &mut Parser, env: &ValueEnv) -> Option<LenPct> {
         _ => return None,
     };
     let expr = match name.as_str() {
-        "calc" => input
-            .parse_nested_block(|i| parse_math_expr(i, env, 0).map(Some)),
+        "calc" => input.parse_nested_block(|i| parse_math_expr(i, env, 0).map(Some)),
         "min" | "max" => {
             let is_min = name == "min";
             input.parse_nested_block(|i| {
@@ -65,7 +64,11 @@ pub fn parse_math_fn(input: &mut Parser, env: &ValueEnv) -> Option<LenPct> {
                         break;
                     }
                     let v = parse_math_expr(i, env, 0)?;
-                    acc = CalcExpr::new(if is_min { CalcExpr::Min(acc.into(), v.into()) } else { CalcExpr::Max(acc.into(), v.into()) });
+                    acc = CalcExpr::new(if is_min {
+                        CalcExpr::Min(acc.into(), v.into())
+                    } else {
+                        CalcExpr::Max(acc.into(), v.into())
+                    });
                 }
                 Ok(Some(acc))
             })
@@ -183,7 +186,10 @@ fn parse_math_atom(
     depth: u32,
 ) -> Result<CalcExpr, cssparser::ParseError<()>> {
     input.skip_whitespace();
-    match input.next().map_err(|_| cssparser::ParseError::custom(()))? {
+    match input
+        .next()
+        .map_err(|_| cssparser::ParseError::custom(()))?
+    {
         cssparser::Token::Number { value, .. } => Ok(CalcExpr::Px(*value as f32)),
         cssparser::Token::Percentage { unit_value, .. } => Ok(CalcExpr::Pct(*unit_value as f32)),
         cssparser::Token::Dimension { value, unit, .. } => {
@@ -1013,10 +1019,7 @@ fn parse_declaration_inner(
             Some(ParsedValue::Times(vals))
         }
         TransitionTimingFunction => {
-            let easings: Vec<Easing> = split_commas(raw)
-                .iter()
-                .map(|p| parse_easing(p))
-                .collect();
+            let easings: Vec<Easing> = split_commas(raw).iter().map(|p| parse_easing(p)).collect();
             Some(ParsedValue::Easings(easings))
         }
         Animation
@@ -1040,9 +1043,22 @@ fn parse_declaration_inner(
             let k = raw.trim().to_ascii_lowercase();
             if matches!(
                 k.as_str(),
-                "disc" | "circle" | "square" | "decimal" | "none" | "decimal-leading-zero"
-                    | "lower-alpha" | "upper-alpha" | "lower-roman" | "upper-roman" | "georgian"
-                    | "armenian" | "latin" | "disclosure-open" | "disclosure-closed" | ""
+                "disc"
+                    | "circle"
+                    | "square"
+                    | "decimal"
+                    | "none"
+                    | "decimal-leading-zero"
+                    | "lower-alpha"
+                    | "upper-alpha"
+                    | "lower-roman"
+                    | "upper-roman"
+                    | "georgian"
+                    | "armenian"
+                    | "latin"
+                    | "disclosure-open"
+                    | "disclosure-closed"
+                    | ""
             ) {
                 Some(ParsedValue::Keyword(k))
             } else {
@@ -1238,27 +1254,25 @@ fn parse_background_shorthand(raw: &str, env: &ValueEnv) -> Option<ParsedValue> 
         }
         let mut words: Vec<&str> = before.split_ascii_whitespace().collect();
         // Pull out repeat keywords first.
-        words.retain(|w| {
-            match w.to_ascii_lowercase().as_str() {
-                "repeat" => {
-                    repeat = BgRepeat::Repeat;
-                    false
-                }
-                "no-repeat" => {
-                    repeat = BgRepeat::NoRepeat;
-                    false
-                }
-                "repeat-x" => {
-                    repeat = BgRepeat::RepeatX;
-                    false
-                }
-                "repeat-y" => {
-                    repeat = BgRepeat::RepeatY;
-                    false
-                }
-                "space" | "round" => false,
-                _ => true,
+        words.retain(|w| match w.to_ascii_lowercase().as_str() {
+            "repeat" => {
+                repeat = BgRepeat::Repeat;
+                false
             }
+            "no-repeat" => {
+                repeat = BgRepeat::NoRepeat;
+                false
+            }
+            "repeat-x" => {
+                repeat = BgRepeat::RepeatX;
+                false
+            }
+            "repeat-y" => {
+                repeat = BgRepeat::RepeatY;
+                false
+            }
+            "space" | "round" => false,
+            _ => true,
         });
         // Try the image / color on the remaining text.
         let rest = words.join(" ");
@@ -1279,10 +1293,7 @@ fn parse_background_shorthand(raw: &str, env: &ValueEnv) -> Option<ParsedValue> 
             // All remaining words are either a color or position parts.
             for w in &words {
                 let lw = w.to_ascii_lowercase();
-                if matches!(
-                    lw.as_str(),
-                    "left" | "right" | "top" | "bottom" | "center"
-                ) {
+                if matches!(lw.as_str(), "left" | "right" | "top" | "bottom" | "center") {
                     pos_words.push(w);
                 } else if parse_lenpct_str(w, env).is_some() {
                     pos_words.push(w);
@@ -1524,20 +1535,13 @@ fn border_width_token(w: &str, env: &ValueEnv) -> Option<f32> {
 }
 
 fn parse_border_widths(raw: &str, env: &ValueEnv) -> Option<[f32; 4]> {
-    let one = |w: &str| -> f32 {
-        border_width_token(&w.to_ascii_lowercase(), env).unwrap_or(3.0)
-    };
+    let one = |w: &str| -> f32 { border_width_token(&w.to_ascii_lowercase(), env).unwrap_or(3.0) };
     let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
     Some(match parts.len() {
         1 => [one(parts[0]); 4],
         2 => [one(parts[0]), one(parts[1]), one(parts[0]), one(parts[1])],
         3 => [one(parts[0]), one(parts[1]), one(parts[2]), one(parts[1])],
-        4 => [
-            one(parts[0]),
-            one(parts[1]),
-            one(parts[2]),
-            one(parts[3]),
-        ],
+        4 => [one(parts[0]), one(parts[1]), one(parts[2]), one(parts[3])],
         _ => return None,
     })
 }
@@ -1560,12 +1564,7 @@ fn parse_border_styles(raw: &str) -> Option<[BorderStyleKind; 4]> {
         1 => [one(parts[0]); 4],
         2 => [one(parts[0]), one(parts[1]), one(parts[0]), one(parts[1])],
         3 => [one(parts[0]), one(parts[1]), one(parts[2]), one(parts[1])],
-        4 => [
-            one(parts[0]),
-            one(parts[1]),
-            one(parts[2]),
-            one(parts[3]),
-        ],
+        4 => [one(parts[0]), one(parts[1]), one(parts[2]), one(parts[3])],
         _ => return None,
     })
 }
@@ -2383,7 +2382,10 @@ fn parse_grid_line(raw: &str) -> Option<GridPlacement> {
             return Some(GridLine::Span(n));
         }
         // Named lines ("col-start") are not supported: treat as auto.
-        t.parse::<i32>().ok().map(GridLine::Line).or(Some(GridLine::Auto))
+        t.parse::<i32>()
+            .ok()
+            .map(GridLine::Line)
+            .or(Some(GridLine::Auto))
     };
     if raw.contains('/') {
         let (a, b) = raw.split_once('/')?;

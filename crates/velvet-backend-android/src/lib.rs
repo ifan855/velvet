@@ -65,16 +65,9 @@ mod android {
         size: (u32, u32),
     }
 
-    fn create_gfx<W: HasWindowHandle>(
-        window: &W,
-        win_w: u32,
-        win_h: u32,
-    ) -> Result<Gfx, String> {
+    fn create_gfx<W: HasWindowHandle>(window: &W, win_w: u32, win_h: u32) -> Result<Gfx, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let raw_window_handle = window
-            .window_handle()
-            .map_err(|e| e.to_string())?
-            .as_raw();
+        let raw_window_handle = window.window_handle().map_err(|e| e.to_string())?.as_raw();
         let raw_display_handle = RawDisplayHandle::Android(AndroidDisplayHandle::new());
         let surface = unsafe {
             instance
@@ -258,8 +251,9 @@ mod android {
                     match g.surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(t)
                         | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                            let view =
-                                t.texture.create_view(&wgpu::TextureViewDescriptor::default());
+                            let view = t
+                                .texture
+                                .create_view(&wgpu::TextureViewDescriptor::default());
                             let params = vello::RenderParams {
                                 base_color: peniko::Color::from_rgba8(255, 255, 255, 255),
                                 width: g.size.0.max(1),

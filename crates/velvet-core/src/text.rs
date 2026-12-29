@@ -206,10 +206,7 @@ impl TextEngine {
     }
 }
 
-fn push_wrap_props(
-    builder: &mut parley::RangedBuilder<'_, TextBrush>,
-    style: &ComputedStyle,
-) {
+fn push_wrap_props(builder: &mut parley::RangedBuilder<'_, TextBrush>, style: &ComputedStyle) {
     match style.white_space {
         VWhiteSpace::Nowrap => {
             builder.push_default(StyleProperty::WhiteSpaceCollapse(
@@ -263,7 +260,10 @@ fn push_run_props(
         );
     }
     if st.font_style_italic != base.font_style_italic && st.font_style_italic {
-        builder.push(StyleProperty::FontStyle(parley::FontStyle::Italic), range.clone());
+        builder.push(
+            StyleProperty::FontStyle(parley::FontStyle::Italic),
+            range.clone(),
+        );
     }
     if (st.font_size - base.font_size).abs() > f32::EPSILON {
         builder.push(StyleProperty::FontSize(st.font_size * scale), range.clone());

@@ -326,7 +326,10 @@ pub enum Rule {
     Import(String),
     /// `@layer name? { ... }` — layered rules cascade below unlayered author
     /// rules; `path` identifies the (possibly nested) layer name.
-    Layer { path: Vec<String>, rules: Vec<Rule> },
+    Layer {
+        path: Vec<String>,
+        rules: Vec<Rule>,
+    },
     /// `@layer a, b;` declaration only: registers layer order.
     LayerDecl(Vec<String>),
     /// Parsed and evaluated-true (we support what we parse; used by @supports).
@@ -1037,7 +1040,15 @@ fn parse_media_query_list(
             Ok(t) => t,
             Err(_) => break,
         };
-        eprintln!("MQ tok kind: {}", match &tok { cssparser::Token::ParenthesisBlock => "PAREN", cssparser::Token::Comma => "COMMA", cssparser::Token::Ident(_) => "IDENT", _ => "OTHER" });
+        eprintln!(
+            "MQ tok kind: {}",
+            match &tok {
+                cssparser::Token::ParenthesisBlock => "PAREN",
+                cssparser::Token::Comma => "COMMA",
+                cssparser::Token::Ident(_) => "IDENT",
+                _ => "OTHER",
+            }
+        );
         match tok {
             cssparser::Token::Comma => {
                 if let Some(q) = current.take() {
@@ -1110,14 +1121,18 @@ fn parse_media_feature(inner: &mut Parser) -> Option<MediaFeature> {
         let op = match &tok {
             cssparser::Token::Delim('>') => {
                 let mut neg = false;
-                if let Ok(cssparser::Token::Delim('=')) = inner.next_including_whitespace_and_comments() {
+                if let Ok(cssparser::Token::Delim('=')) =
+                    inner.next_including_whitespace_and_comments()
+                {
                     neg = true;
                 }
                 Some((">", neg))
             }
             cssparser::Token::Delim('<') => {
                 let mut eq = false;
-                if let Ok(cssparser::Token::Delim('=')) = inner.next_including_whitespace_and_comments() {
+                if let Ok(cssparser::Token::Delim('=')) =
+                    inner.next_including_whitespace_and_comments()
+                {
                     eq = true;
                 }
                 Some(("<", eq))
@@ -1154,7 +1169,10 @@ fn parse_media_feature(inner: &mut Parser) -> Option<MediaFeature> {
     } else {
         Some(MediaConstraint::Exact(parse_media_value(inner)?))
     };
-    Some(MediaFeature { kind: feature, constraint })
+    Some(MediaFeature {
+        kind: feature,
+        constraint,
+    })
 }
 
 fn parse_media_feature_range(inner: &mut Parser) -> Option<MediaFeature> {
@@ -1191,15 +1209,13 @@ fn parse_media_feature_range(inner: &mut Parser) -> Option<MediaFeature> {
         MediaConstraint::Max(lo)
     };
     let _ = first_eq;
-    Some(MediaFeature { kind, constraint: Some(constraint) })
+    Some(MediaFeature {
+        kind,
+        constraint: Some(constraint),
+    })
 }
 
-fn media_constraint_from_cmp(
-    name: &str,
-    dir: &str,
-    eq: bool,
-    v: MediaValue,
-) -> MediaFeature {
+fn media_constraint_from_cmp(name: &str, dir: &str, eq: bool, v: MediaValue) -> MediaFeature {
     let kind = match name {
         "width" | "min-width" | "max-width" => MediaFeatureKind::Width,
         "height" | "min-height" | "max-height" => MediaFeatureKind::Height,
@@ -1214,7 +1230,10 @@ fn media_constraint_from_cmp(
         ("<", false) => MediaConstraint::Max(exclusive(v)),
         _ => MediaConstraint::Exact(v),
     };
-    MediaFeature { kind, constraint: Some(constraint) }
+    MediaFeature {
+        kind,
+        constraint: Some(constraint),
+    }
 }
 
 /// Approximate `(width > 600px)` by nudging the bound.

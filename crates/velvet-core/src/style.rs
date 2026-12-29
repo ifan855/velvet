@@ -492,7 +492,13 @@ pub fn flatten_sheets(sheets: &[Sheet], env: &MediaEnv) -> Vec<MatchCandidate> {
     let mut layer_ids: HashMap<String, u32> = HashMap::new();
     for s in sheets {
         let mut rules: Vec<(Rule, u32)> = Vec::new();
-        collect_rules(&s.sheet.rules, env, &mut rules, &mut layer_ids, &mut Vec::new());
+        collect_rules(
+            &s.sheet.rules,
+            env,
+            &mut rules,
+            &mut layer_ids,
+            &mut Vec::new(),
+        );
         for (rule, layer) in rules {
             if let Rule::Style(sr) = rule {
                 out.push(MatchCandidate {
@@ -561,9 +567,7 @@ fn collect_layered(
                     collect_layered(&mr.rules, env, out, layer_ids, layer_path, layer);
                 }
             }
-            Rule::Group(inner) => {
-                collect_layered(inner, env, out, layer_ids, layer_path, layer)
-            }
+            Rule::Group(inner) => collect_layered(inner, env, out, layer_ids, layer_path, layer),
             Rule::Layer { path, rules } => {
                 let idx = layer_path.len();
                 for p in path {
@@ -621,7 +625,10 @@ fn media_feature_matches(f: &crate::css::MediaFeature, env: &MediaEnv) -> bool {
         }
         (
             MediaFeatureKind::Width,
-            MediaConstraint::Between(MediaValue::Length(Length::Px(a)), MediaValue::Length(Length::Px(b))),
+            MediaConstraint::Between(
+                MediaValue::Length(Length::Px(a)),
+                MediaValue::Length(Length::Px(b)),
+            ),
         ) => env.width >= *a && env.width <= *b,
         (MediaFeatureKind::Height, MediaConstraint::Min(MediaValue::Length(Length::Px(px)))) => {
             env.height >= *px
@@ -672,9 +679,7 @@ fn media_feature_matches(f: &crate::css::MediaFeature, env: &MediaEnv) -> bool {
         (MediaFeatureKind::Resolution, c) => match c {
             MediaConstraint::Min(MediaValue::Resolution(r)) => env.dpr >= *r,
             MediaConstraint::Max(MediaValue::Resolution(r)) => env.dpr <= *r,
-            MediaConstraint::Exact(MediaValue::Resolution(r)) => {
-                (env.dpr - *r).abs() < 0.01
-            }
+            MediaConstraint::Exact(MediaValue::Resolution(r)) => (env.dpr - *r).abs() < 0.01,
             _ => false,
         },
         _ => false,
@@ -1133,7 +1138,15 @@ fn cascade_element(
         });
     }
     matched.sort_by_key(cascade_sort_key);
-    eprintln!("CASCADE node={} matched={} first={}", node, matched.len(), matched.first().map(|m| m.decl.prop.name().to_string()+":"+m.decl.raw.as_ref()).unwrap_or_default());
+    eprintln!(
+        "CASCADE node={} matched={} first={}",
+        node,
+        matched.len(),
+        matched
+            .first()
+            .map(|m| m.decl.prop.name().to_string() + ":" + m.decl.raw.as_ref())
+            .unwrap_or_default()
+    );
 
     // Custom properties first (substitution for the rest of this element).
     for m in &matched {
@@ -1380,8 +1393,12 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
         }
         // borders
         (
-            PropertyId::Border | PropertyId::BorderTop | PropertyId::BorderRight
-            | PropertyId::BorderBottom | PropertyId::BorderLeft | PropertyId::Outline,
+            PropertyId::Border
+            | PropertyId::BorderTop
+            | PropertyId::BorderRight
+            | PropertyId::BorderBottom
+            | PropertyId::BorderLeft
+            | PropertyId::Outline,
             PV::Border(b),
         ) => {
             let color = b.color.unwrap_or(style.color);
@@ -1633,10 +1650,15 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
                 "none" => ListStyle::None,
                 "circle" => ListStyle::Circle,
                 "square" => ListStyle::Square,
-                "decimal" | "decimal-leading-zero" | "lower-alpha" | "upper-alpha"
-                | "lower-roman" | "upper-roman" | "georgian" | "armenian" | "latin" => {
-                    ListStyle::Decimal
-                }
+                "decimal"
+                | "decimal-leading-zero"
+                | "lower-alpha"
+                | "upper-alpha"
+                | "lower-roman"
+                | "upper-roman"
+                | "georgian"
+                | "armenian"
+                | "latin" => ListStyle::Decimal,
                 _ => ListStyle::Disc,
             };
         }

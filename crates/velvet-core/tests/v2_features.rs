@@ -2,13 +2,13 @@
 //! media queries, @layer, grid placement, transition longhands, keyframe
 //! easing, display:contents, white-space, inline style, mutation API.
 
+use std::collections::HashMap;
+use velvet_core::css::Origin as StyleOrigin;
 use velvet_core::css::{parse_stylesheet, PropertyId};
 use velvet_core::decl::{parse_declaration, ValueEnv};
 use velvet_core::html::parse_html;
-use velvet_core::css::Origin as StyleOrigin;
 use velvet_core::style::{compute_styles, CascadeInput, ElementState};
 use velvet_core::Document;
-use std::collections::HashMap;
 
 fn find_tag(dom: &velvet_core::dom::Dom, tag: &str) -> velvet_core::dom::NodeId {
     dom.descendants(dom.document)
@@ -16,7 +16,10 @@ fn find_tag(dom: &velvet_core::dom::Dom, tag: &str) -> velvet_core::dom::NodeId 
         .unwrap_or_else(|| panic!("tag <{}> not found", tag))
 }
 
-fn cascade(dom: &velvet_core::dom::Dom, css: &str) -> HashMap<velvet_core::dom::NodeId, velvet_core::style::ComputedStyle> {
+fn cascade(
+    dom: &velvet_core::dom::Dom,
+    css: &str,
+) -> HashMap<velvet_core::dom::NodeId, velvet_core::style::ComputedStyle> {
     let author = parse_stylesheet(css, 1000);
     let candidates = velvet_core::style::flatten_sheets(
         &[velvet_core::style::Sheet {
@@ -51,10 +54,18 @@ fn border_shorthand_expands() {
     let styles = cascade(&dom, ".a { border: 2px solid rgb(255 0 0); }");
     let div = find_tag(&dom, "div");
     let s = &styles[&div];
-    assert!(s.border_width.iter().all(|w| *w == 2.0), "width: {:?}", s.border_width);
+    assert!(
+        s.border_width.iter().all(|w| *w == 2.0),
+        "width: {:?}",
+        s.border_width
+    );
     let c = s.border_color[0];
     let [r, g, b, _] = c.components;
-    assert!((r - 1.0).abs() < 0.01 && g == 0.0 && b == 0.0, "color: {:?}", c.components);
+    assert!(
+        (r - 1.0).abs() < 0.01 && g == 0.0 && b == 0.0,
+        "color: {:?}",
+        c.components
+    );
 }
 
 #[test]
@@ -93,7 +104,11 @@ fn calc_evaluates() {
     let v = parse_declaration(&PropertyId::Width, "clamp(100px, 50%, 300px)", &env);
     match v {
         Some(velvet_core::decl::ParsedValue::Length(velvet_core::values::Length::Px(px))) => {
-            assert!((px - 300.0).abs() < 0.01, "clamp mid 50% of 800 clamps to max 300, got {}", px);
+            assert!(
+                (px - 300.0).abs() < 0.01,
+                "clamp mid 50% of 800 clamps to max 300, got {}",
+                px
+            );
         }
         other => panic!("expected px, got {:?}", other),
     }
@@ -105,9 +120,27 @@ fn media_and_semantics() {
         "@media (min-width: 500px) and (prefers-color-scheme: dark) { .a { color: red; } }",
         0,
     );
-    let ok_env = velvet_core::style::MediaEnv { width: 800.0, height: 600.0, dark: true, reduced_motion: false, dpr: 1.0 };
-    let bad_width = velvet_core::style::MediaEnv { width: 400.0, height: 600.0, dark: true, reduced_motion: false, dpr: 1.0 };
-    let bad_scheme = velvet_core::style::MediaEnv { width: 800.0, height: 600.0, dark: false, reduced_motion: false, dpr: 1.0 };
+    let ok_env = velvet_core::style::MediaEnv {
+        width: 800.0,
+        height: 600.0,
+        dark: true,
+        reduced_motion: false,
+        dpr: 1.0,
+    };
+    let bad_width = velvet_core::style::MediaEnv {
+        width: 400.0,
+        height: 600.0,
+        dark: true,
+        reduced_motion: false,
+        dpr: 1.0,
+    };
+    let bad_scheme = velvet_core::style::MediaEnv {
+        width: 800.0,
+        height: 600.0,
+        dark: false,
+        reduced_motion: false,
+        dpr: 1.0,
+    };
     if let velvet_core::css::Rule::Media(mr) = &sheet.rules[0] {
         assert!(velvet_core::style::media_matches(&mr.queries, &ok_env));
         assert!(!velvet_core::style::media_matches(&mr.queries, &bad_width));
@@ -120,7 +153,13 @@ fn media_and_semantics() {
 #[test]
 fn media_range_syntax_and_ratio() {
     let sheet = parse_stylesheet("@media (width >= 600px) { .a { color: red; } }", 0);
-    let env = velvet_core::style::MediaEnv { width: 700.0, height: 900.0, dark: false, reduced_motion: false, dpr: 1.0 };
+    let env = velvet_core::style::MediaEnv {
+        width: 700.0,
+        height: 900.0,
+        dark: false,
+        reduced_motion: false,
+        dpr: 1.0,
+    };
     if let velvet_core::css::Rule::Media(mr) = &sheet.rules[0] {
         assert!(velvet_core::style::media_matches(&mr.queries, &env));
     } else {
@@ -128,9 +167,24 @@ fn media_range_syntax_and_ratio() {
     }
     let sheet = parse_stylesheet("@media (min-aspect-ratio: 16/9) { .a { color: red; } }", 0);
     if let velvet_core::css::Rule::Media(mr) = &sheet.rules[0] {
-        let wide = velvet_core::style::MediaEnv { width: 1600.0, height: 900.0, dark: false, reduced_motion: false, dpr: 1.0 };
-        assert!(velvet_core::style::media_matches(&mr.queries, &wide), "1600x900 ≈ 1.78 ≥ 16/9");
-        let tall = velvet_core::style::MediaEnv { width: 400.0, height: 900.0, dark: false, reduced_motion: false, dpr: 1.0 };
+        let wide = velvet_core::style::MediaEnv {
+            width: 1600.0,
+            height: 900.0,
+            dark: false,
+            reduced_motion: false,
+            dpr: 1.0,
+        };
+        assert!(
+            velvet_core::style::media_matches(&mr.queries, &wide),
+            "1600x900 ≈ 1.78 ≥ 16/9"
+        );
+        let tall = velvet_core::style::MediaEnv {
+            width: 400.0,
+            height: 900.0,
+            dark: false,
+            reduced_motion: false,
+            dpr: 1.0,
+        };
         assert!(!velvet_core::style::media_matches(&mr.queries, &tall));
     } else {
         panic!("expected media rule");
@@ -140,7 +194,10 @@ fn media_range_syntax_and_ratio() {
 #[test]
 fn grid_placement_parses_to_computed() {
     let dom = parse_html("<body><div class=g><i>x</i></div></body>");
-    let styles = cascade(&dom, ".g { display: grid; } i { grid-column: 1 / 3; grid-row: span 2; }");
+    let styles = cascade(
+        &dom,
+        ".g { display: grid; } i { grid-column: 1 / 3; grid-row: span 2; }",
+    );
     let i = find_tag(&dom, "i");
     let s = &styles[&i];
     assert_eq!(
@@ -177,7 +234,10 @@ fn keyframe_per_frame_easing_extracted() {
         0,
     );
     if let velvet_core::css::Rule::Keyframes(kf) = &sheet.rules[0] {
-        assert_eq!(kf.frames[0].easing, Some(velvet_core::values::Easing::Linear));
+        assert_eq!(
+            kf.frames[0].easing,
+            Some(velvet_core::values::Easing::Linear)
+        );
         // The timing-function declaration is removed from the animatable decls.
         assert!(kf.frames[0]
             .decls
@@ -192,8 +252,13 @@ fn keyframe_per_frame_easing_extracted() {
 fn display_contents_promotes_children() {
     let mut doc = Document::new();
     doc.set_viewport(800.0, 600.0, 1.0);
-    doc.set_html("<body><div class=outer><div class=ghost><p class=inner>hello</p></div></div></body>");
-    doc.set_stylesheet(StyleOrigin::Author, ".ghost { display: contents; } .inner { color: blue; width: 300px; }");
+    doc.set_html(
+        "<body><div class=outer><div class=ghost><p class=inner>hello</p></div></div></body>",
+    );
+    doc.set_stylesheet(
+        StyleOrigin::Author,
+        ".ghost { display: contents; } .inner { color: blue; width: 300px; }",
+    );
     doc.tick(0.0);
     doc.ensure_layout();
     // The inner paragraph must get real geometry even though its parent is
@@ -241,7 +306,11 @@ fn cascade_layer_ordering() {
     let styles = cascade(&dom, css);
     let div = find_tag(&dom, "div");
     let c = styles[&div].color;
-    assert!(c.components[1] > 0.4 && c.components[0] < 0.1, "unlayered author beats layered: {:?}", c.components);
+    assert!(
+        c.components[1] > 0.4 && c.components[0] < 0.1,
+        "unlayered author beats layered: {:?}",
+        c.components
+    );
 }
 
 #[test]
@@ -310,7 +379,10 @@ fn vertical_align_parses() {
     let dom = parse_html("<body><span class=v>x</span></body>");
     let styles = cascade(&dom, ".v { vertical-align: super; }");
     let span = find_tag(&dom, "span");
-    assert_eq!(styles[&span].vertical_align, velvet_core::values::VAlign::Super);
+    assert_eq!(
+        styles[&span].vertical_align,
+        velvet_core::values::VAlign::Super
+    );
 }
 
 #[test]
@@ -353,9 +425,9 @@ fn import_resolves_via_asset_loader() {
     let div = find_tag(&doc.dom, "div");
     let st = doc.effective_styles();
     let c = st[&div].color;
-    assert!(c.components[0] > 0.9, "@import should load: {:?}", c.components);
+    assert!(
+        c.components[0] > 0.9,
+        "@import should load: {:?}",
+        c.components
+    );
 }
-
-
-
-

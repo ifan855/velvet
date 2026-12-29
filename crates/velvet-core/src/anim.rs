@@ -535,11 +535,10 @@ impl AnimationTimeline {
             .iter()
             .all(|(_, t)| COMPOSITOR_PROPS.contains(&t.prop))
             && self.anims.iter().all(|(_, a)| {
-                a.keyframes.frames.iter().all(|f| {
-                    f.decls
-                        .iter()
-                        .all(|d| COMPOSITOR_PROPS.contains(&d.prop))
-                })
+                a.keyframes
+                    .frames
+                    .iter()
+                    .all(|f| f.decls.iter().all(|d| COMPOSITOR_PROPS.contains(&d.prop)))
             })
     }
 

@@ -6,7 +6,9 @@
 //! Inline-blocks inside paragraphs split paragraphs at v0.1 (documented gap).
 
 use crate::dom::NodeId;
-use crate::style::{ComputedStyle, Display as VDisplay, Position as VPosition, WhiteSpace as VWhiteSpace};
+use crate::style::{
+    ComputedStyle, Display as VDisplay, Position as VPosition, WhiteSpace as VWhiteSpace,
+};
 use crate::text::{TextEngine, TextLayout};
 use crate::values::Length;
 use std::collections::{HashMap, HashSet};
@@ -596,7 +598,10 @@ fn build_subtree(
     }
 
     let tn = tree
-        .new_with_children(to_taffy_style(&parent_style_final, basis, false), &taffy_children)
+        .new_with_children(
+            to_taffy_style(&parent_style_final, basis, false),
+            &taffy_children,
+        )
         .expect("container node");
     node_map.insert(node, tn);
     tn
@@ -659,12 +664,7 @@ pub fn collect_inline_pieces(
         }
         n
     }
-    fn visit(
-        dom: &crate::dom::Dom,
-        n: NodeId,
-        ws: VWhiteSpace,
-        out: &mut Vec<InlinePiece>,
-    ) {
+    fn visit(dom: &crate::dom::Dom, n: NodeId, ws: VWhiteSpace, out: &mut Vec<InlinePiece>) {
         let d = dom.node(n);
         match &d.data {
             crate::dom::NodeData::Text(t) => {
@@ -709,7 +709,10 @@ pub fn collect_inline_pieces(
     }
     if let Some(InlinePiece::Text { text, .. }) = merged.first_mut() {
         // Collapse modes trim the leading space at line starts; pre modes keep it.
-        if matches!(ws, VWhiteSpace::Normal | VWhiteSpace::Nowrap | VWhiteSpace::PreLine) {
+        if matches!(
+            ws,
+            VWhiteSpace::Normal | VWhiteSpace::Nowrap | VWhiteSpace::PreLine
+        ) {
             *text = text.trim_start_matches(' ').to_string();
         }
     }
@@ -765,7 +768,10 @@ pub fn pieces_to_runs(
     let mut text = String::new();
     let mut runs = Vec::new();
     for p in pieces {
-        let InlinePiece::Text { text: t, style_node } = p;
+        let InlinePiece::Text {
+            text: t,
+            style_node,
+        } = p;
         let st = styles.get(style_node).cloned().unwrap_or_default();
         text.push_str(t);
         runs.push((t.clone(), st));
