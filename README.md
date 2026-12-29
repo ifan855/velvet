@@ -65,8 +65,10 @@ cargo ndk -t arm64-v8a build --release -p velvet-backend-android --lib
 adb install target/apk/velvet-demo-arm64.apk
 ```
 
-CI publishes both `velvet-android-arm64` (the SDL3 `.so` for embedders) and
-`velvet-demo-apk` (an installable, testable GUI APK) on every push.
+CI publishes `velvet-android-arm64` (the SDL3 `.so` for embedders),
+`velvet-demo-apk` (an installable, testable GUI APK), and
+`velvet-linux-x86_64` (the `velvet-demo` binary + SDL3 `.so` + bundled
+assets, built against a vendored SDL3) on every push.
 Touch input maps to pointer events with mobile-style tap-hover emulation; demo
 content and fonts load from APK assets via the NDK AssetManager.
 

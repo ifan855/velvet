@@ -25,9 +25,6 @@ fn main() -> Result<(), String> {
 
     let dark = !html.contains("data-theme=\"light\"");
 
-    // Register bundled fonts + asset loader for images.
-    let asset_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-
     let config = WindowConfig {
         title: format!("velvet — {}", which),
         width: 1024,
@@ -38,27 +35,27 @@ fn main() -> Result<(), String> {
 
     // Font registration happens through a Document hook: the backend creates
     // the Document internally, so we register fonts on the first frame.
+    // Assets resolve through demo_asset (portable: packaged layout, cwd, or
+    // the source tree).
     let mut fonts_done = false;
     run_window_with_events(config, |doc: &mut Document, events, _delta| {
         if !fonts_done {
             for w in [400usize, 500, 600, 700] {
-                let p = asset_dir.join(format!("fonts/Inter-latin-{}-normal.ttf", w));
-                if let Ok(bytes) = std::fs::read(&p) {
+                let p = format!("fonts/Inter-latin-{}-normal.ttf", w);
+                if let Some(bytes) = demo_asset(&p) {
                     doc.register_font_as(bytes, "Inter", Some(w as f32));
                 }
             }
             // Generic families map to the bundled Inter for demo parity.
             for name in ["sans-serif", "system-ui", "monospace"] {
-                let w = if name == "monospace" { 400usize } else { 400 };
-                let p = asset_dir.join(format!("fonts/Inter-latin-{}-normal.ttf", w));
-                if let Ok(bytes) = std::fs::read(&p) {
-                    doc.register_font_as(bytes, name, Some(w as f32));
+                let p = "fonts/Inter-latin-400-normal.ttf";
+                if let Some(bytes) = demo_asset(p) {
+                    doc.register_font_as(bytes, name, Some(400.0));
                 }
             }
-            let asset_root = asset_dir.join("demo");
             doc.asset_loader = Some(Box::new(move |src: &str| {
                 let rel = src.trim_start_matches("./");
-                std::fs::read(asset_root.join(rel)).ok()
+                demo_asset(&format!("demo/{rel}"))
             }));
             fonts_done = true;
             doc.tick(0.0);

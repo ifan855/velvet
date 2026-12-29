@@ -156,15 +156,25 @@ pub fn run_window_with_events(
     }))
     .map_err(|e| e.to_string())?;
 
+    // Clamp the requested limits to what the adapter supports: low-end GPUs
+    // (e.g. Raspberry Pi, older Intel) report max_texture_dimension_2d of
+    // 4096 while wgpu's defaults request 8192 — an unclamped request would
+    // fail device creation outright.
+    let limits = wgpu::Limits::default().or_worse_values_from(&adapter.limits());
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("velvet-device"),
         required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        required_limits: limits,
         experimental_features: wgpu::ExperimentalFeatures::default(),
         memory_hints: wgpu::MemoryHints::default(),
         trace: wgpu::Trace::Off,
     }))
     .map_err(|e| e.to_string())?;
+    // Driver validation problems surface as logged errors, not process aborts
+    // (wgpu's default uncaptured-error handler panics).
+    device.on_uncaptured_error(std::sync::Arc::new(|err| {
+        log::error!("wgpu uncaptured error (frame may be skipped): {err}");
+    }));
 
     let caps = surface.get_capabilities(&adapter);
     // Non-sRGB 8-bit formats only (see `create_target` for why): the blit
@@ -206,7 +216,9 @@ pub fn run_window_with_events(
         &device,
         vello::RendererOptions {
             use_cpu: false,
-            antialiasing_support: vello::AaSupport::all(),
+            // Only `AaConfig::Area` is used; skipping the MSAA pipeline
+            // variants cuts renderer startup time measurably.
+            antialiasing_support: vello::AaSupport::area_only(),
             num_init_threads: None,
             pipeline_cache: None,
         },

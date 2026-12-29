@@ -70,10 +70,13 @@ fn render_to_png(doc: &mut Document, w: u32, h: u32) -> Vec<u8> {
         apply_limit_buckets: false,
     }))
     .expect("gpu adapter (lavapipe works: apt install mesa-vulkan-drivers)");
+    // Clamp limits to the adapter: low-end GPUs report 4096 texture dims
+    // while wgpu's defaults request 8192, which fails device creation.
+    let limits = wgpu::Limits::default().or_worse_values_from(&adapter.limits());
     let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("velvet-golden"),
         required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
+        required_limits: limits,
         experimental_features: wgpu::ExperimentalFeatures::default(),
         memory_hints: wgpu::MemoryHints::default(),
         trace: wgpu::Trace::Off,

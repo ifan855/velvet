@@ -8,7 +8,12 @@
 //! onto the `ANativeWindow`. Vello rasterizes through compute shaders, so
 //! frames go into an intermediate storage-bound texture and are then blitted
 //! onto the surface (swapchain images can't take a storage binding on most
-//! devices — see `create_target`). Touch input maps to pointer_down/up/move;
+//! devices — see `create_target`). GPU setup is bounded and logged: device
+//! limits are clamped to what the adapter reports (many Android GPUs expose
+//! 4096 texture dimensions while wgpu's defaults request 8192), failed
+//! attempts back off instead of hammering the driver, wgpu validation errors
+//! go to logcat instead of aborting the process, and vello builds only the
+//! Area AA pipelines the engine uses. Touch input maps to pointer_down/up/move;
 //! taps emulate hover like mobile Chrome. Demo content (HTML + fonts) loads
 //! from APK assets via the NDK AssetManager.
 
@@ -17,8 +22,16 @@ mod android {
     use android_activity::input::{InputEvent, MotionAction};
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
     use raw_window_handle::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle};
+    use std::sync::Arc;
     use std::time::Duration;
     use velvet_core::Document;
+
+    /// GPU setup attempts before we stop retrying and wait for the next
+    /// window lifecycle event (InitWindow resets this). Bounded attempts +
+    /// backoff matter: retrying in a tight loop re-creates a VkInstance +
+    /// VkSurface on the ANativeWindow every 16 ms, which churns driver /
+    /// window resources until the process is killed by the platform.
+    const MAX_SETUP_ATTEMPTS: u32 = 8;
 
     const DEMO_HTML: &str = "demo/hero.html";
 
@@ -118,35 +131,90 @@ mod android {
         }
     }
 
-    fn create_gfx<W: HasWindowHandle>(window: &W, win_w: u32, win_h: u32) -> Result<Gfx, String> {
+    /// Phase-A GPU setup: the wgpu instance + adapter, created **once** per
+    /// process and reused across setup attempts and window lifecycles. Only
+    /// window-derived resources (surface, device, renderer) are recreated.
+    struct SetupBase {
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        adapter_info: String,
+    }
+
+    fn init_instance_adapter() -> Result<SetupBase, String> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| e.to_string())?;
+        let info = adapter.get_info();
+        Ok(SetupBase {
+            adapter_info: format!("{} ({:?})", info.name, info.backend),
+            instance,
+            adapter,
+        })
+    }
+
+    /// Request a device with limits clamped to what the adapter actually
+    /// supports. wgpu's default limits request `max_texture_dimension_2d`
+    /// of 8192, while a large share of Android GPUs (Mali/Adreno mid-range)
+    /// only expose 4096 — an unclamped request fails device creation, which
+    /// used to leave the app on a permanent black screen (and the retry
+    /// loop churning the window until the platform killed it). Downlevel
+    /// limits are the second rung for stricter drivers.
+    fn request_device(
+        adapter: &wgpu::Adapter,
+        limits: wgpu::Limits,
+    ) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("velvet-android"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+    }
+
+    fn create_gfx<W: HasWindowHandle>(
+        base: &SetupBase,
+        window: &W,
+        win_w: u32,
+        win_h: u32,
+    ) -> Result<Gfx, String> {
         let raw_window_handle = window.window_handle().map_err(|e| e.to_string())?.as_raw();
         let raw_display_handle = RawDisplayHandle::Android(AndroidDisplayHandle::new());
         let surface = unsafe {
-            instance
+            base.instance
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: Some(raw_display_handle),
                     raw_window_handle,
                 })
                 .map_err(|e| e.to_string())?
         };
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| e.to_string())?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("velvet-android"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
-            experimental_features: wgpu::ExperimentalFeatures::default(),
-            memory_hints: wgpu::MemoryHints::default(),
-            trace: wgpu::Trace::Off,
-        }))
-        .map_err(|e| e.to_string())?;
-        let caps = surface.get_capabilities(&adapter);
+        let adapter_limits = base.adapter.limits();
+        let limits = wgpu::Limits::default().or_worse_values_from(&adapter_limits);
+        let (device, queue) = match request_device(&base.adapter, limits) {
+            Ok(dq) => dq,
+            Err(primary) => {
+                let downlevel =
+                    wgpu::Limits::downlevel_defaults().or_worse_values_from(&adapter_limits);
+                log::warn!(
+                    "device request at default limits failed ({primary}); retrying at downlevel limits"
+                );
+                request_device(&base.adapter, downlevel)
+                    .map_err(|e| format!("device creation failed: {primary} / downlevel: {e}"))?
+            }
+        };
+        // Surface wgpu validation errors in logcat instead of aborting the
+        // process (wgpu's default uncaptured-error handler panics — one
+        // driver validation quirk would otherwise take the whole app down).
+        device.on_uncaptured_error(Arc::new(|err| {
+            log::error!("wgpu uncaptured error (frame may be skipped): {err}");
+        }));
+        let caps = surface.get_capabilities(&base.adapter);
         // Non-sRGB 8-bit formats only (see `create_target` for why): the blit
         // stores Vello's display-encoded pixels verbatim, so an sRGB surface
         // would double-encode them.
@@ -166,7 +234,10 @@ mod android {
             &device,
             vello::RendererOptions {
                 use_cpu: false,
-                antialiasing_support: vello::AaSupport::all(),
+                // The engine only ever paints with `AaConfig::Area`; building
+                // the MSAA pipeline variants would add several seconds of
+                // driver shader compilation to startup on Android GPUs.
+                antialiasing_support: vello::AaSupport::area_only(),
                 num_init_threads: None,
                 pipeline_cache: None,
             },
@@ -209,7 +280,12 @@ mod android {
         let mut scene = vello::Scene::new();
         let start = std::time::Instant::now();
         let mut need_setup = true;
-        let mut setup_failures = 0u32;
+        let mut base: Option<SetupBase> = None;
+        let mut setup_attempts = 0u32;
+        let mut setup_gave_up = false;
+        let mut setup_backoff_ms = 16u64;
+        let mut rendered_frames = 0u32;
+        let mut render_failures = 0u32;
         let mut destroyed = false;
 
         loop {
@@ -218,7 +294,12 @@ mod android {
             let mut input_batch: Vec<(MotionAction, f32, f32)> = Vec::new();
             app.poll_events(Some(Duration::from_millis(8)), |event| match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
+                    // Fresh window: start a new setup epoch (bounded retries
+                    // reset; the instance/adapter survive and are reused).
                     need_setup = true;
+                    setup_attempts = 0;
+                    setup_gave_up = false;
+                    setup_backoff_ms = 16;
                 }
                 PollEvent::Main(MainEvent::WindowResized { .. })
                 | PollEvent::Main(MainEvent::RedrawNeeded { .. }) => {
@@ -273,10 +354,37 @@ mod android {
             }
 
             // Lazily create GPU + document once a native window exists.
-            if need_setup {
+            if need_setup && !setup_gave_up {
                 if let Some(window) = app.native_window() {
+                    // Phase A (instance + adapter) runs once; it is window-
+                    // independent and must not be redone per attempt.
+                    if base.is_none() {
+                        match init_instance_adapter() {
+                            Ok(b) => {
+                                log::info!("velvet GPU adapter: {}", b.adapter_info);
+                                base = Some(b);
+                            }
+                            Err(err) => {
+                                setup_attempts += 1;
+                                log::error!(
+                                    "GPU adapter init failed (attempt {setup_attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
+                                );
+                                if setup_attempts >= MAX_SETUP_ATTEMPTS {
+                                    setup_gave_up = true;
+                                    log::error!(
+                                        "giving up GPU setup until the next window event; app stays black but alive"
+                                    );
+                                } else {
+                                    std::thread::sleep(Duration::from_millis(setup_backoff_ms));
+                                    setup_backoff_ms = (setup_backoff_ms * 2).min(512);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let base_ref = base.as_ref().expect("adapter set above");
                     let (ww, wh) = (window.width().max(1) as u32, window.height().max(1) as u32);
-                    match create_gfx(&window, ww, wh) {
+                    match create_gfx(base_ref, &window, ww, wh) {
                         Ok(g) => {
                             dpr = app
                                 .config()
@@ -286,20 +394,36 @@ mod android {
                                 .max(1.0);
                             let mut d = Document::new();
                             setup_document(&app, &mut d, dpr, g.size.0, g.size.1);
+                            log::info!(
+                                "velvet initialized: {}x{} px, dpr {dpr:.2} — rendering first frame",
+                                g.size.0,
+                                g.size.1
+                            );
                             doc = Some(d);
                             gfx = Some(g);
                             need_setup = false;
-                            setup_failures = 0;
+                            setup_attempts = 0;
+                            setup_backoff_ms = 16;
                         }
                         Err(err) => {
-                            // Usually transient (adapter/GPU not ready yet):
-                            // retry next frame, but surface failures in
-                            // logcat so permanent breakage is diagnosable.
-                            setup_failures += 1;
-                            if setup_failures == 1 || setup_failures % 120 == 0 {
-                                log::error!("GPU init failed (attempt {setup_failures}): {err}");
+                            // Retry a bounded number of times with backoff —
+                            // a failed attempt frees its surface/device, so a
+                            // tight retry loop would hammer the driver with
+                            // fresh VkInstance + VkSurface creation on the
+                            // window (which the platform eventually kills).
+                            setup_attempts += 1;
+                            log::error!(
+                                "GPU setup failed (attempt {setup_attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
+                            );
+                            if setup_attempts >= MAX_SETUP_ATTEMPTS {
+                                setup_gave_up = true;
+                                log::error!(
+                                    "giving up GPU setup until the next window event; app stays black but alive"
+                                );
+                            } else {
+                                std::thread::sleep(Duration::from_millis(setup_backoff_ms));
+                                setup_backoff_ms = (setup_backoff_ms * 2).min(512);
                             }
-                            std::thread::sleep(Duration::from_millis(16));
                             continue;
                         }
                     }
@@ -345,16 +469,13 @@ mod android {
                                 height: g.size.1.max(1),
                                 antialiasing_method: vello::AaConfig::Area,
                             };
-                            if g.renderer
-                                .render_to_texture(
-                                    &g.device,
-                                    &g.queue,
-                                    &scene,
-                                    &g.target_view,
-                                    &params,
-                                )
-                                .is_ok()
-                            {
+                            if let Ok(()) = g.renderer.render_to_texture(
+                                &g.device,
+                                &g.queue,
+                                &scene,
+                                &g.target_view,
+                                &params,
+                            ) {
                                 // Blit the rendered frame onto the swapchain
                                 // (separate pass; Vello already submitted its
                                 // compute work to the same queue).
@@ -371,6 +492,23 @@ mod android {
                                 );
                                 g.queue.submit([encoder.finish()]);
                                 g.queue.present(t);
+                                if rendered_frames == 0 {
+                                    log::info!(
+                                        "first frame presented after {:.1}s",
+                                        start.elapsed().as_secs_f64()
+                                    );
+                                }
+                                rendered_frames += 1;
+                            } else {
+                                // Logged (rate-limited), not fatal: the next
+                                // frame retries. Driver-level errors surface
+                                // through the uncaptured-error handler too.
+                                render_failures += 1;
+                                if render_failures <= 5 || render_failures % 120 == 0 {
+                                    log::error!(
+                                        "vello render_to_texture failed (#{render_failures})"
+                                    );
+                                }
                             }
                         }
                         wgpu::CurrentSurfaceTexture::Timeout

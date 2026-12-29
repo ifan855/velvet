@@ -57,11 +57,13 @@ rm -f "$OUT/base.apk"
   --min-sdk-version 24 --target-sdk-version 34 \
   --auto-add-overlay
 
-# 2) native library.
-( cd "$OUT" && zip -q -u base.apk lib/arm64-v8a/$(basename "$SO") )
+# 2) native library — stored uncompressed so the loader can map it straight
+#    from the APK (extractNativeLibs="false"; also required for devices with
+#    16 KB page sizes).
+( cd "$OUT" && zip -q -u -X -0 base.apk lib/arm64-v8a/$(basename "$SO") )
 
-# 3) align + sign.
-"$ZIPALIGN" -f 4 "$OUT/base.apk" "$OUT/$APK_NAME"
+# 3) align (native libs page-aligned to 16 KB; other entries 4-byte) + sign.
+"$ZIPALIGN" -f -P 16 4 "$OUT/base.apk" "$OUT/$APK_NAME"
 "$APKSIGNER" sign --ks "$KS" --ks-pass pass:android \
   --out "$OUT/$APK_NAME" "$OUT/$APK_NAME" >/dev/null
 

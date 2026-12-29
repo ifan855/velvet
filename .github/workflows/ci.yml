@@ -66,6 +66,50 @@ jobs:
           path: crates/velvet/tests/golden/
           if-no-files-found: ignore
 
+  linux-build:
+    name: linux build artifacts (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # SDL3 from the vendored source (no system package needed).
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libclang-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxext-dev \
+            libxfixes-dev libxss-dev libxinerama-dev libxrender-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev libasound2-dev
+
+      - name: Build release demo binary + SDL3 cdylib (bundled SDL3)
+        run: |
+          cargo build --release -p velvet --bin velvet-demo \
+            --features velvet-backend-sdl3/bundled
+          cargo build --release -p velvet-backend-sdl3 --lib --features bundled
+        env:
+          SDL_UNIX_CONSOLE_BUILD: "ON"
+
+      - name: Package Linux build
+        run: |
+          mkdir -p dist/assets
+          cp target/release/velvet-demo dist/
+          cp target/release/libvelvet_backend_sdl3.so dist/
+          cp -r crates/velvet/assets/fonts dist/assets/fonts
+          cp -r crates/velvet/assets/demo dist/assets/demo
+          tar -czf velvet-linux-x86_64.tar.gz -C dist \
+            velvet-demo libvelvet_backend_sdl3.so assets
+
+      - name: Upload Linux build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: velvet-linux-x86_64
+          path: velvet-linux-x86_64.tar.gz
+          if-no-files-found: error
+
   golden-regen:
     name: regenerate goldens (manual)
     runs-on: ubuntu-latest
