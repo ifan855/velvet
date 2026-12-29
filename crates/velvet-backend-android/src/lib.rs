@@ -169,20 +169,25 @@ mod android {
         let stream = env
             .call_method(
                 resolver,
-                "openInputStream",
-                "(Landroid/net/Uri;)Ljava/io/InputStream;",
+                jni_str!("openInputStream"),
+                jni_sig!("(Landroid/net/Uri;)Ljava/io/InputStream;"),
                 &[JValue::Object(uri)],
             )?
             .l()?;
         if stream.is_null() {
-            return Err(jni::errors::Error::JniCall(jni::sys::JNI_ERR));
+            return Err(jni::errors::Error::NullPtr("openInputStream returned null"));
         }
         let buf = env.new_byte_array(64 * 1024)?;
         let buf_obj = unsafe { JObject::from_raw(env, buf.as_raw()) };
         let mut out = Vec::new();
         loop {
             let n = env
-                .call_method(&stream, "read", "([B)I", &[JValue::Object(&buf_obj)])?
+                .call_method(
+                    &stream,
+                    jni_str!("read"),
+                    jni_sig!("([B)I"),
+                    &[JValue::Object(&buf_obj)],
+                )?
                 .i()?;
             if n < 0 {
                 break;
@@ -190,7 +195,7 @@ mod android {
             let chunk = env.convert_byte_array(&buf)?;
             out.extend_from_slice(&chunk[..n as usize]);
         }
-        let _ = env.call_method(&stream, "close", "()V", &[]);
+        let _ = env.call_method(&stream, jni_str!("close"), jni_sig!("()V"), &[]);
         Ok(out)
     }
 
@@ -214,25 +219,45 @@ mod android {
         let result: jni::errors::Result<Option<Vec<u8>>> = vm.attach_current_thread(|env| {
             let activity = unsafe { JObject::from_raw(env, activity_raw) };
             let intent = env
-                .call_method(&activity, "getIntent", "()Landroid/content/Intent;", &[])?
+                .call_method(
+                    &activity,
+                    jni_str!("getIntent"),
+                    jni_sig!("()Landroid/content/Intent;"),
+                    &[],
+                )?
                 .l()?;
             if intent.is_null() {
                 return Ok(None);
             }
             let action = env
-                .call_method(&intent, "getAction", "()Ljava/lang/String;", &[])?
+                .call_method(
+                    &intent,
+                    jni_str!("getAction"),
+                    jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )?
                 .l()?;
             let action = jstr(env, &action).unwrap_or_default();
             match action.as_str() {
                 ACTION_VIEW => {
                     let data = env
-                        .call_method(&intent, "getData", "()Landroid/net/Uri;", &[])?
+                        .call_method(
+                            &intent,
+                            jni_str!("getData"),
+                            jni_sig!("()Landroid/net/Uri;"),
+                            &[],
+                        )?
                         .l()?;
                     if data.is_null() {
                         return Ok(None);
                     }
                     let scheme = env
-                        .call_method(&data, "getScheme", "()Ljava/lang/String;", &[])?
+                        .call_method(
+                            &data,
+                            jni_str!("getScheme"),
+                            jni_sig!("()Ljava/lang/String;"),
+                            &[],
+                        )?
                         .l()?;
                     let scheme = jstr(env, &scheme).unwrap_or_default();
                     // No network support (no INTERNET permission); content://
@@ -244,8 +269,8 @@ mod android {
                     let resolver = env
                         .call_method(
                             &activity,
-                            "getContentResolver",
-                            "()Landroid/content/ContentResolver;",
+                            jni_str!("getContentResolver"),
+                            jni_sig!("()Landroid/content/ContentResolver;"),
                             &[],
                         )?
                         .l()?;
@@ -257,8 +282,8 @@ mod android {
                     let stream = env
                         .call_method(
                             &intent,
-                            "getParcelableExtra",
-                            "(Ljava/lang/String;)Landroid/os/Parcelable;",
+                            jni_str!("getParcelableExtra"),
+                            jni_sig!("(Ljava/lang/String;)Landroid/os/Parcelable;"),
                             &[JValue::Object(&extra_obj)],
                         )?
                         .l()?;
@@ -266,8 +291,8 @@ mod android {
                         let resolver = env
                             .call_method(
                                 &activity,
-                                "getContentResolver",
-                                "()Landroid/content/ContentResolver;",
+                                jni_str!("getContentResolver"),
+                                jni_sig!("()Landroid/content/ContentResolver;"),
                                 &[],
                             )?
                             .l()?;
@@ -278,8 +303,8 @@ mod android {
                     let text = env
                         .call_method(
                             &intent,
-                            "getStringExtra",
-                            "(Ljava/lang/String;)Ljava/lang/String;",
+                            jni_str!("getStringExtra"),
+                            jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
                             &[JValue::Object(&extra_obj)],
                         )?
                         .l()?;
@@ -311,8 +336,9 @@ mod android {
     /// Best-effort Toast on the Java main thread (visible GPU status without
     /// adb). Errors are logged, never fatal.
     fn show_toast(app: &AndroidApp, msg: String) {
-        let app = app.clone();
+        let app_for_cb = app.clone();
         app.run_on_java_main_thread(Box::new(move || {
+            let app = app_for_cb;
             let vm_ptr = app.vm_as_ptr();
             if vm_ptr.is_null() {
                 return;
@@ -323,13 +349,11 @@ mod android {
                 let activity = unsafe { JObject::from_raw(env, activity_raw) };
                 let text = env.new_string(&msg)?;
                 let text_obj = unsafe { JObject::from_raw(env, text.as_raw()) };
-                let cls = env.find_class("android/widget/Toast")?;
-                let cls_obj = unsafe { JObject::from_raw(env, cls.as_raw()) };
                 let toast = env
                     .call_static_method(
-                        &cls_obj,
-                        "makeText",
-                        "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;",
+                        jni_str!("android/widget/Toast"),
+                        jni_str!("makeText"),
+                        jni_sig!("(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;"),
                         &[
                             JValue::Object(&activity),
                             JValue::Object(&text_obj),
@@ -337,7 +361,7 @@ mod android {
                         ],
                     )?
                     .l()?;
-                env.call_method(&toast, "show", "()V", &[])?;
+                env.call_method(&toast, jni_str!("show"), jni_sig!("()V"), &[])?;
                 Ok(())
             });
             if let Err(e) = result {
@@ -649,7 +673,7 @@ mod android {
         }
         DEMOS
             .iter()
-            .find(|d| ids.iter().any(|id| id == format!("demo-{d}")))
+            .find(|d| ids.iter().any(|id| *id == format!("demo-{d}")))
             .copied()
     }
 
