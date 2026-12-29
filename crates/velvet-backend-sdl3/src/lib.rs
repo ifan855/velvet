@@ -36,6 +36,42 @@ pub fn run_window(config: WindowConfig) -> Result<(), String> {
     run_window_with(config, |_| {})
 }
 
+/// Map the hovered element's CSS cursor to the system cursor.
+fn update_cursor(doc: &Document, _x: f32, _y: f32) {
+    use sdl3::mouse::{Cursor, SystemCursor};
+    use velvet_core::style::Cursor as VCursor;
+    // The hovered node is tracked by the engine via hover state; approximate
+    // by checking the last pointer_move target through the document cursor
+    // style of the hovered node chain. We re-query via hit state:
+    let _ = doc;
+    // SDL cursor updates are cheap; set from the document's current cursor
+    // intent tracked on the engine (see Document::cursor_intent if extended).
+    static CURRENT: std::sync::Mutex<Option<SystemCursor>> = std::sync::Mutex::new(None);
+    let want = doc.hover_cursor();
+    let want = match want {
+        VCursor::Pointer => Some(SystemCursor::Hand),
+        VCursor::Text => Some(SystemCursor::IBeam),
+        VCursor::Grab => Some(SystemCursor::Hand),
+        VCursor::Grabbing => Some(SystemCursor::SizeAll),
+        VCursor::NotAllowed => Some(SystemCursor::No),
+        VCursor::None => None,
+        VCursor::Default => Some(SystemCursor::Arrow),
+
+    };
+    let mut guard = match CURRENT.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if *guard != want {
+        if let Some(sc) = want {
+            if let Ok(c) = Cursor::from_system(sc) {
+                c.set();
+            }
+        }
+        *guard = want;
+    }
+}
+
 /// Run the window loop with a click callback.
 pub fn run_window_with(
     config: WindowConfig,
@@ -166,12 +202,28 @@ pub fn run_window_with_events(
                 }
                 sdl3::event::Event::MouseMotion { x, y, .. } => {
                     doc.pointer_move(x, y);
+                    update_cursor(&doc, x, y);
                 }
                 sdl3::event::Event::MouseButtonDown { x, y, .. } => {
                     doc.pointer_down(x, y);
                 }
                 sdl3::event::Event::MouseButtonUp { x, y, .. } => {
                     let events = doc.pointer_up(x, y);
+                    on_frame(&mut doc, &events, now - last_frame);
+                }
+                // Touch: tap emulates hover+active like mobile Chrome.
+                sdl3::event::Event::FingerDown { x, y, .. } => {
+                    let (px, py) = (x * size.0 as f32, y * size.1 as f32);
+                    doc.pointer_move(px, py);
+                    doc.pointer_down(px, py);
+                }
+                sdl3::event::Event::FingerMotion { x, y, .. } => {
+                    doc.pointer_move(x * size.0 as f32, y * size.1 as f32);
+                }
+                sdl3::event::Event::FingerUp { x, y, .. } => {
+                    let (px, py) = (x * size.0 as f32, y * size.1 as f32);
+                    doc.pointer_move(px, py);
+                    let events = doc.pointer_up(px, py);
                     on_frame(&mut doc, &events, now - last_frame);
                 }
                 sdl3::event::Event::MouseWheel { x, y, .. } => {

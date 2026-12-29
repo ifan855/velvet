@@ -1,16 +1,17 @@
 [workspace]
 resolver = "2"
-members = ["crates/velvet-core", "crates/velvet-backend-sdl3", "crates/velvet"]
+members = [
+    "crates/velvet-core",
+    "crates/velvet-backend-sdl3",
+    "crates/velvet-backend-android",
+    "crates/velvet",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/ifan855/velvet"
-
-[workspace.dependencies]
-velvet-core = { path = "crates/velvet-core" }
-velvet-backend-sdl3 = { path = "crates/velvet-backend-sdl3" }
 
 [profile.release]
 opt-level = 3

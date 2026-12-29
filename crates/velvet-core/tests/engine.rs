@@ -78,6 +78,7 @@ fn cascade_author_beats_ua_and_specificity_orders() {
             height: 600.0,
             dark: false,
             reduced_motion: false,
+            dpr: 1.0,
         },
     );
     let states: HashMap<_, ElementState> = HashMap::new();
@@ -89,6 +90,7 @@ fn cascade_author_beats_ua_and_specificity_orders() {
         viewport_h: 600.0,
         dark: false,
         reduced_motion: false,
+        dpr: 1.0,
     };
     let out = compute_styles(&input);
     // The element: html > body > div.
@@ -131,6 +133,7 @@ fn custom_properties_and_var_substitution() {
             height: 600.0,
             dark: false,
             reduced_motion: false,
+            dpr: 1.0,
         },
     );
     let states: HashMap<_, ElementState> = HashMap::new();
@@ -142,6 +145,7 @@ fn custom_properties_and_var_substitution() {
         viewport_h: 600.0,
         dark: false,
         reduced_motion: false,
+        dpr: 1.0,
     };
     let out = compute_styles(&input);
     let html = dom.element_children(dom.document).next().unwrap();

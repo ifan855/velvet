@@ -17,6 +17,10 @@ pub struct ValueEnv {
     pub viewport_w: f32,
     pub viewport_h: f32,
     pub current_color: Option<Color>,
+    /// Basis that bare percentages inside calc() resolve against
+    /// (containing-block width is not known at cascade time; sizing uses the
+    /// viewport width as an approximation, font contexts use the font size).
+    pub pct_basis: f32,
 }
 
 impl Default for ValueEnv {
@@ -27,7 +31,190 @@ impl Default for ValueEnv {
             viewport_w: 800.0,
             viewport_h: 600.0,
             current_color: None,
+            pct_basis: 800.0,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// calc() / min() / max() / clamp()
+// ---------------------------------------------------------------------------
+
+/// Parse a full math expression (`calc(...)`, or bare `min()/max()/clamp()`)
+/// and resolve it to a LenPct. Pure percentages stay percentages; everything
+/// else resolves to px against `env`.
+pub fn parse_math_fn(input: &mut Parser, env: &ValueEnv) -> Option<LenPct> {
+    input.skip_whitespace();
+    let name = match input.next().ok()? {
+        cssparser::Token::Function(f) => f.to_ascii_lowercase(),
+        _ => return None,
+    };
+    let expr = match name.as_str() {
+        "calc" => input
+            .parse_nested_block(|i| parse_math_expr(i, env, 0).map(Some)),
+        "min" | "max" => {
+            let is_min = name == "min";
+            input.parse_nested_block(|i| {
+                let mut acc = parse_math_expr(i, env, 0)?;
+                loop {
+                    i.skip_whitespace();
+                    if i.is_exhausted() {
+                        break;
+                    }
+                    if i.try_parse(|p| p.expect_comma()).is_err() {
+                        break;
+                    }
+                    let v = parse_math_expr(i, env, 0)?;
+                    acc = CalcExpr::new(if is_min { CalcExpr::Min(acc.into(), v.into()) } else { CalcExpr::Max(acc.into(), v.into()) });
+                }
+                Ok(Some(acc))
+            })
+        }
+        "clamp" => input.parse_nested_block(|i| {
+            let lo = parse_math_expr(i, env, 0)?;
+            i.skip_whitespace();
+            let _ = i.try_parse(|p| p.expect_comma());
+            let val = parse_math_expr(i, env, 0)?;
+            i.skip_whitespace();
+            let _ = i.try_parse(|p| p.expect_comma());
+            let hi = parse_math_expr(i, env, 0)?;
+            Ok(Some(CalcExpr::new(CalcExpr::Max(
+                lo.into(),
+                CalcExpr::new(CalcExpr::Min(val.into(), hi.into())).into(),
+            ))))
+        }),
+        _ => return None,
+    }
+    .ok()??;
+    calc_to_lenpct(expr, env)
+}
+
+impl CalcExpr {
+    fn new(e: CalcExpr) -> CalcExpr {
+        // Constant-fold simple numeric leaves where possible.
+        e
+    }
+}
+
+fn calc_to_lenpct(e: CalcExpr, env: &ValueEnv) -> Option<LenPct> {
+    if let Some(p) = e.as_pct() {
+        return Some(LenPct::Pct(p));
+    }
+    // A percentage anywhere in a non-pure expression resolves against env.pct_basis.
+    Some(LenPct::Px(e.eval(env.pct_basis)))
+}
+
+/// Parse the inside of a calc() expression into a symbolic tree.
+fn parse_math_expr(
+    input: &mut Parser,
+    env: &ValueEnv,
+    depth: u32,
+) -> Result<CalcExpr, cssparser::ParseError<()>> {
+    if depth > 16 {
+        return Err(cssparser::ParseError::custom(()));
+    }
+    let mut acc = parse_math_term(input, env, depth)?;
+    loop {
+        input.skip_whitespace();
+        let before = input.state();
+        let op = match input.next() {
+            Ok(cssparser::Token::Delim('+')) => 1,
+            Ok(cssparser::Token::Delim('-')) => 2,
+            _ => {
+                input.reset(&before);
+                break;
+            }
+        };
+        input.skip_whitespace();
+        let rhs = match parse_math_term(input, env, depth) {
+            Ok(v) => v,
+            Err(_) => {
+                input.reset(&before);
+                break;
+            }
+        };
+        acc = if op == 1 {
+            CalcExpr::Add(Box::new(acc), Box::new(rhs))
+        } else {
+            CalcExpr::Sub(Box::new(acc), Box::new(rhs))
+        };
+    }
+    Ok(acc)
+}
+
+fn parse_math_term(
+    input: &mut Parser,
+    env: &ValueEnv,
+    depth: u32,
+) -> Result<CalcExpr, cssparser::ParseError<()>> {
+    let mut acc = parse_math_atom(input, env, depth)?;
+    loop {
+        input.skip_whitespace();
+        let before = input.state();
+        let op = match input.next() {
+            Ok(cssparser::Token::Delim('*')) => 1,
+            Ok(cssparser::Token::Delim('/')) => 2,
+            _ => {
+                input.reset(&before);
+                break;
+            }
+        };
+        input.skip_whitespace();
+        // The right side of * and / is a plain number.
+        let n = match input.next() {
+            Ok(cssparser::Token::Number { value, .. }) => *value as f32,
+            _ => {
+                input.reset(&before);
+                break;
+            }
+        };
+        acc = if op == 1 {
+            CalcExpr::Mul(Box::new(acc), n)
+        } else {
+            CalcExpr::Div(Box::new(acc), n)
+        };
+    }
+    Ok(acc)
+}
+
+fn parse_math_atom(
+    input: &mut Parser,
+    env: &ValueEnv,
+    depth: u32,
+) -> Result<CalcExpr, cssparser::ParseError<()>> {
+    input.skip_whitespace();
+    match input.next().map_err(|_| cssparser::ParseError::custom(()))? {
+        cssparser::Token::Number { value, .. } => Ok(CalcExpr::Px(*value as f32)),
+        cssparser::Token::Percentage { unit_value, .. } => Ok(CalcExpr::Pct(*unit_value as f32)),
+        cssparser::Token::Dimension { value, unit, .. } => {
+            let v = *value as f32;
+            let px = match unit.to_ascii_lowercase().as_str() {
+                "px" => v,
+                "pt" => v * 96.0 / 72.0,
+                "em" => v * env.font_size,
+                "rem" => v * env.root_font_size,
+                "vw" => v * env.viewport_w / 100.0,
+                "vh" => v * env.viewport_h / 100.0,
+                "vmin" => v * env.viewport_w.min(env.viewport_h) / 100.0,
+                "vmax" => v * env.viewport_w.max(env.viewport_h) / 100.0,
+                "ex" | "ch" => v * env.font_size * 0.5,
+                _ => v,
+            };
+            Ok(CalcExpr::Px(px))
+        }
+        cssparser::Token::ParenthesisBlock => {
+            let inner = input.parse_nested_block(|i| parse_math_expr(i, env, depth + 1));
+            inner.map_err(|_| cssparser::ParseError::custom(()))
+        }
+        cssparser::Token::Function(f) => {
+            let name = f.to_ascii_lowercase();
+            let e = input.parse_nested_block(|i| match name.as_str() {
+                "calc" => parse_math_expr(i, env, depth + 1),
+                _ => Err(cssparser::ParseError::custom(())),
+            });
+            e.map_err(|_| cssparser::ParseError::custom(()))
+        }
+        _ => Err(cssparser::ParseError::custom(())),
     }
 }
 
@@ -42,7 +229,7 @@ pub fn substitute_vars(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Op
         return Some(raw.to_string());
     }
     let mut out = String::with_capacity(raw.len());
-    let mut parser = Parser::new(raw);
+    let parser = Parser::new(raw);
     let mut cycle = false;
     walk(parser, &mut out, lookup, 0, &mut cycle);
     if cycle {
@@ -136,6 +323,22 @@ fn next_tokens(input: &mut Parser) -> String {
 /// vmin, vmax, unitless 0). Returns None for non-length values.
 pub fn parse_lenpct(input: &mut Parser, env: &ValueEnv) -> Option<LenPct> {
     input.skip_whitespace();
+    // calc()/min()/max()/clamp() are accepted wherever a length is.
+    {
+        let before = input.state();
+        let is_math = matches!(
+            input.next().ok()?,
+            cssparser::Token::Function(ref f)
+                if {
+                    let f = f.to_ascii_lowercase();
+                    f == "calc" || f == "min" || f == "max" || f == "clamp"
+                }
+        );
+        input.reset(&before);
+        if is_math {
+            return parse_math_fn(input, env);
+        }
+    }
     match input.next().ok()? {
         cssparser::Token::Dimension { value, unit, .. } => {
             let v = *value as f32;
@@ -228,90 +431,7 @@ fn parse_color_tok(input: &mut Parser, env: &ValueEnv) -> Option<Color> {
 // Gradients
 // ---------------------------------------------------------------------------
 
-fn parse_gradient_stops(input: &mut Parser, env: &ValueEnv) -> Vec<(f32, Color)> {
-    let mut stops: Vec<(f32, Color)> = Vec::new();
-    let mut have_px = false;
-    let _ = input.parse_nested_block(|inner| {
-        loop {
-            inner.skip_whitespace();
-            if inner.is_exhausted() {
-                break;
-            }
-            // Each stop: color [percent|px]; separated by commas.
-            let color = parse_color_tok(inner, env);
-            if color.is_none() {
-                // Unknown function (e.g. color-mix) — skip its tokens.
-                while inner.next_including_whitespace_and_comments().is_ok() {}
-                continue;
-            }
-            inner.skip_whitespace();
-            let mut offset: Option<f32> = None;
-            let before = inner.state();
-            if let Ok(tok) = inner.next_including_whitespace_and_comments() {
-                match tok {
-                    cssparser::Token::Percentage { unit_value, .. } => {
-                        offset = Some(*unit_value as f32 / 100.0);
-                    }
-                    cssparser::Token::Dimension { value, .. } if *value as f32 > 0.0 => {
-                        offset = Some(0.0);
-                        have_px = true;
-                    }
-                    _ => {
-                        inner.reset(&before);
-                    }
-                }
-            } else {
-                inner.reset(&before);
-            }
-            if let Some(c) = color {
-                stops.push((offset.unwrap_or(-1.0), c));
-            }
-            inner.skip_whitespace();
-            if inner.try_parse(|p| p.expect_comma()).is_err() {
-                break;
-            }
-        }
-        Ok::<(), cssparser::ParseError<()>>(())
-    });
-    // Normalize offsets: auto stops distributed evenly per CSS spec.
-    let n = stops.len();
-    if n >= 2 {
-        for i in 0..n {
-            if stops[i].0 < 0.0 {
-                if i == 0 {
-                    stops[i].0 = 0.0;
-                } else if i == n - 1 {
-                    stops[i].0 = 1.0;
-                }
-            }
-        }
-        // Fill remaining unspecified positions linearly between specified ones.
-        let mut i = 0;
-        while i < n {
-            if stops[i].0 < 0.0 {
-                let start = i - 1;
-                let mut end = i;
-                while end < n && stops[end].0 < 0.0 {
-                    end += 1;
-                }
-                let lo = stops[start.min(n - 1)].0;
-                let hi = if end < n { stops[end].0 } else { 1.0 };
-                let count = (end - start) as f32;
-                for k in start + 1..end {
-                    stops[k].0 = lo + (hi - lo) * (k - start) as f32 / count;
-                }
-                i = end;
-            } else {
-                i += 1;
-            }
-        }
-    } else if n == 1 {
-        stops[0].0 = 0.0;
-    }
-    let _ = have_px;
-    stops
-}
-
+#[allow(unused_assignments)] // saw_comma is a lookahead flag; final writes are dead by design
 fn parse_gradient(input: &mut Parser, env: &ValueEnv) -> Option<GradientDesc> {
     input.skip_whitespace();
     let name = match input.next().ok()? {
@@ -514,27 +634,6 @@ fn parse_gradient(input: &mut Parser, env: &ValueEnv) -> Option<GradientDesc> {
     })
 }
 
-fn css_angle_from_direction(dir: &str) -> f32 {
-    // CSS angles measured from "to top" = 0deg, clockwise. Kept as radians
-    // measured from north, clockwise (paint converts to gradient-line points).
-    let deg = match dir.trim() {
-        "top" => 0.0,
-        "right" => 90.0,
-        "bottom" => 180.0,
-        "left" => 270.0,
-        "top right" => 45.0,
-        "right top" => 45.0,
-        "bottom right" => 135.0,
-        "right bottom" => 135.0,
-        "bottom left" => 225.0,
-        "left bottom" => 225.0,
-        "top left" => 315.0,
-        "left top" => 315.0,
-        _ => 180.0, // "to bottom"
-    };
-    deg * (std::f32::consts::PI / 180.0)
-}
-
 // ---------------------------------------------------------------------------
 // Parsed values
 // ---------------------------------------------------------------------------
@@ -549,15 +648,27 @@ pub enum ParsedValue {
     Sides([Length; 4]),
     RadiusSides([LenPct; 4]),
     BgLayers(Vec<BackgroundLayer>),
+    BgSizes(Vec<BgSize>),
+    BgPositions(Vec<[LenPct; 2]>),
+    BgRepeats(Vec<BgRepeat>),
+    Colors(Vec<Color>),
+    BorderWidths([f32; 4]),
+    BorderStyles([BorderStyleKind; 4]),
+    Border(Box<BorderSpec>),
     Shadows(Vec<Shadow>),
     Transform(TransformList),
     Filters(Vec<FilterFn>),
     ClipPath(ClipPath),
     Transition(Vec<TransitionSpec>),
+    TransitionProps(Vec<String>),
+    Times(Vec<f32>),
+    Easings(Vec<Easing>),
+    TextDecor(Box<TextDecorSpec>),
+    VAlign(VAlign),
     Animations(Vec<AnimationSpec>),
     Fonts(Vec<String>),
     GridTemplate(GridTemplate),
-    GridLine(GridLine),
+    GridLine(GridPlacement),
     LineHeight(LineHeight),
     AspectRatio(f32),
     ZIndex(i32),
@@ -566,6 +677,24 @@ pub enum ParsedValue {
     Content(Box<str>),
     AutoKw,
     NoneKw,
+}
+
+/// `border[-top|-right|-bottom|-left]: <width> <style> <color>` (any subset).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorderSpec {
+    pub width: f32,
+    pub style: BorderStyleKind,
+    pub color: Option<Color>,
+}
+
+/// Parsed `text-decoration` shorthand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextDecorSpec {
+    pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
+    pub color: Option<Color>,
+    pub thickness: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -662,6 +791,22 @@ pub enum GridLine {
     Span(u32),
 }
 
+/// `grid-column` / `grid-row`: start and end placement lines.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GridPlacement {
+    pub start: GridLine,
+    pub end: GridLine,
+}
+
+impl Default for GridPlacement {
+    fn default() -> Self {
+        GridPlacement {
+            start: GridLine::Auto,
+            end: GridLine::Auto,
+        }
+    }
+}
+
 /// Parse a raw declaration value into a typed value for `prop`.
 /// Returns None if unparseable (declaration dropped).
 pub fn parse_declaration(prop: &PropertyId, raw: &str, env: &ValueEnv) -> Option<ParsedValue> {
@@ -677,7 +822,7 @@ pub fn parse_declaration(prop: &PropertyId, raw: &str, env: &ValueEnv) -> Option
 fn parse_declaration_inner(
     prop: &PropertyId,
     raw: &str,
-    parser: &mut Parser,
+    _parser: &mut Parser,
     env: &ValueEnv,
 ) -> Option<ParsedValue> {
     use PropertyId::*;
@@ -749,22 +894,22 @@ fn parse_declaration_inner(
         Color | BackgroundColor | OutlineColor | CaretColor | AccentColor | TextDecorationColor
         | ScrollbarColor => parse_color_str(raw, env).map(ParsedValue::Color),
         BorderColor => {
-            // 1-4 colors
             let colors = parse_color_list(raw, env);
             if colors.is_empty() {
                 None
             } else {
-                Some(ParsedValue::Keyword(format!(
-                    "border-color:{}",
-                    colors.len()
-                )))
-                .map(|_| ParsedValue::Color(colors[0]))
-                .map(|v| v)
+                Some(ParsedValue::Colors(colors))
             }
         }
+        // borders
+        BorderWidth => parse_border_widths(raw, env).map(ParsedValue::BorderWidths),
+        BorderStyle => parse_border_styles(raw).map(ParsedValue::BorderStyles),
+        Border | BorderTop | BorderRight | BorderBottom | BorderLeft => {
+            parse_border_shorthand(raw, env).map(|b| ParsedValue::Border(Box::new(b)))
+        }
+        Outline => parse_border_shorthand(raw, env).map(|b| ParsedValue::Border(Box::new(b))),
         // backgrounds
         Background => parse_background_shorthand(raw, env),
-        BackgroundColor => parse_color_str(raw, env).map(ParsedValue::Color),
         BackgroundImage => {
             let mut layers = Vec::new();
             for part in split_commas(raw) {
@@ -773,12 +918,14 @@ fn parse_declaration_inner(
                     layers.push(BackgroundLayer {
                         color: None,
                         image: Some(crate::values::BackgroundImage::Gradient(g)),
+                        ..BackgroundLayer::color_only(None)
                     });
                 } else if let Some(u) = extract_url(&part) {
                     if !u.is_empty() {
                         layers.push(BackgroundLayer {
                             color: None,
                             image: Some(crate::values::BackgroundImage::Url(u)),
+                            ..BackgroundLayer::color_only(None)
                         });
                     }
                 } else if part.trim().eq_ignore_ascii_case("none") {
@@ -787,6 +934,9 @@ fn parse_declaration_inner(
             }
             Some(ParsedValue::BgLayers(layers))
         }
+        BackgroundSize => parse_bg_sizes(raw, env).map(ParsedValue::BgSizes),
+        BackgroundPosition => parse_bg_positions(raw, env).map(ParsedValue::BgPositions),
+        BackgroundRepeat => parse_bg_repeats(raw).map(ParsedValue::BgRepeats),
         // shadows
         BoxShadow | TextShadow => parse_shadow_list(raw, env).map(ParsedValue::Shadows),
         // transforms
@@ -831,6 +981,18 @@ fn parse_declaration_inner(
             };
             Some(ParsedValue::Num(w.clamp(1.0, 1000.0)))
         }
+        VerticalAlign => parse_vertical_align(raw, env).map(ParsedValue::VAlign),
+        TextDecoration => parse_text_decor(raw, env).map(|t| ParsedValue::TextDecor(Box::new(t))),
+        TextDecorationLine => {
+            let k = raw.trim().to_ascii_lowercase();
+            Some(ParsedValue::TextDecor(Box::new(TextDecorSpec {
+                underline: k.contains("underline"),
+                overline: k.contains("overline"),
+                line_through: k.contains("line-through"),
+                color: None,
+                thickness: None,
+            })))
+        }
         TextDecorationThickness => parse_lenpct_str(raw, env)
             .map(|l| l.resolve(env.font_size))
             .map(ParsedValue::Num),
@@ -839,19 +1001,23 @@ fn parse_declaration_inner(
         }
         Flex => parse_flex_shorthand(raw, env),
         Transition => parse_transition_shorthand(raw),
-        TransitionProperty => Some(ParsedValue::Transition(vec![TransitionSpec {
-            property: raw.trim().to_string(),
-            duration: 0.0,
-            easing: Easing::Ease,
-            delay: 0.0,
-        }])),
+        TransitionProperty => {
+            let props: Vec<String> = split_commas(raw)
+                .into_iter()
+                .map(|p| p.trim().to_ascii_lowercase())
+                .collect();
+            Some(ParsedValue::TransitionProps(props))
+        }
         TransitionDuration | TransitionDelay => {
-            let mut vals = Vec::new();
-            for part in split_commas(raw) {
-                vals.push(parse_time(&part));
-            }
-            let _ = vals;
-            Some(ParsedValue::Keyword(raw.to_ascii_lowercase()))
+            let vals: Vec<f32> = split_commas(raw).iter().map(|p| parse_time(p)).collect();
+            Some(ParsedValue::Times(vals))
+        }
+        TransitionTimingFunction => {
+            let easings: Vec<Easing> = split_commas(raw)
+                .iter()
+                .map(|p| parse_easing(p))
+                .collect();
+            Some(ParsedValue::Easings(easings))
         }
         Animation
         | AnimationName
@@ -866,11 +1032,29 @@ fn parse_declaration_inner(
         GridTemplateColumns | GridTemplateRows => {
             parse_grid_template(raw, env).map(ParsedValue::GridTemplate)
         }
+        GridAutoColumns | GridAutoRows => {
+            parse_grid_template(raw, env).map(ParsedValue::GridTemplate)
+        }
         GridColumn | GridRow => parse_grid_line(raw).map(ParsedValue::GridLine),
+        ListStyleType => {
+            let k = raw.trim().to_ascii_lowercase();
+            if matches!(
+                k.as_str(),
+                "disc" | "circle" | "square" | "decimal" | "none" | "decimal-leading-zero"
+                    | "lower-alpha" | "upper-alpha" | "lower-roman" | "upper-roman" | "georgian"
+                    | "armenian" | "latin" | "disclosure-open" | "disclosure-closed" | ""
+            ) {
+                Some(ParsedValue::Keyword(k))
+            } else {
+                Some(ParsedValue::Keyword(k))
+            }
+        }
         Content => {
             if raw.trim().eq_ignore_ascii_case("none") || raw.trim().eq_ignore_ascii_case("normal")
             {
                 Some(ParsedValue::NoneKw)
+            } else if raw.trim().starts_with("attr(") {
+                Some(ParsedValue::NoneKw) // attr() content is not supported
             } else {
                 let s = raw.trim().trim_matches('"').trim_matches('\'');
                 Some(ParsedValue::Content(s.into()))
@@ -895,7 +1079,6 @@ fn try_keyword_prop(prop: &PropertyId, raw: &str) -> Option<String> {
         &OverflowY,
         &TextAlign,
         &TextTransform,
-        &TextDecorationLine,
         &WhiteSpace,
         &OverflowWrap,
         &WordBreak,
@@ -916,9 +1099,6 @@ fn try_keyword_prop(prop: &PropertyId, raw: &str) -> Option<String> {
         &FontStyle,
         &FontVariantNumeric,
         &Direction,
-        &VerticalAlign,
-        &BorderStyle,
-        &ListStyleType,
         &ScrollbarWidth,
         &ScrollBehavior,
         &MixBlendMode,
@@ -926,11 +1106,7 @@ fn try_keyword_prop(prop: &PropertyId, raw: &str) -> Option<String> {
         &Appearance,
         &TouchAction,
         &FontStretch,
-        &BackgroundSize,
-        &BackgroundPosition,
-        &BackgroundRepeat,
         &Isolation,
-        &TextDecorationStyle,
         &AnimationDirection,
         &AnimationFillMode,
         &AnimationPlayState,
@@ -1044,45 +1220,412 @@ pub fn extract_url(v: &str) -> Option<String> {
 
 fn parse_background_shorthand(raw: &str, env: &ValueEnv) -> Option<ParsedValue> {
     let mut color = None;
-    let mut layers = Vec::new();
+    let mut layers: Vec<BackgroundLayer> = Vec::new();
     for part in split_commas(raw) {
-        // Try color on the first segment, images on every segment.
-        if color.is_none() {
-            // A color can share the segment with an image: try known color prefixes.
-            let trimmed = part.trim();
-            if !trimmed.starts_with("url(") && !trimmed.contains("-gradient(") {
-                if let Some(c) = parse_color_str(trimmed, env) {
-                    color = Some(c);
-                    continue;
+        let mut size = BgSize::Auto;
+        let mut position = [LenPct::Pct(0.0), LenPct::Pct(0.0)];
+        let mut repeat = BgRepeat::Repeat;
+        let mut have_pos = false;
+        // `pos / size` split (the slash belongs to the position/size group).
+        let (before, after) = match part.find('/') {
+            Some(i) => (&part[..i], Some(&part[i + 1..])),
+            None => (part.as_str(), None),
+        };
+        if let Some(sz) = after {
+            if let Some(s) = parse_bg_size(sz, env) {
+                size = s;
+            }
+        }
+        let mut words: Vec<&str> = before.split_ascii_whitespace().collect();
+        // Pull out repeat keywords first.
+        words.retain(|w| {
+            match w.to_ascii_lowercase().as_str() {
+                "repeat" => {
+                    repeat = BgRepeat::Repeat;
+                    false
+                }
+                "no-repeat" => {
+                    repeat = BgRepeat::NoRepeat;
+                    false
+                }
+                "repeat-x" => {
+                    repeat = BgRepeat::RepeatX;
+                    false
+                }
+                "repeat-y" => {
+                    repeat = BgRepeat::RepeatY;
+                    false
+                }
+                "space" | "round" => false,
+                _ => true,
+            }
+        });
+        // Try the image / color on the remaining text.
+        let rest = words.join(" ");
+        let mut image = None;
+        if !rest.is_empty() {
+            let mut pp = Parser::new(&rest);
+            if let Some(g) = parse_gradient(&mut pp, env) {
+                image = Some(BackgroundImage::Gradient(g));
+            } else if let Some(u) = extract_url(&rest) {
+                if !u.is_empty() {
+                    image = Some(BackgroundImage::Url(u));
                 }
             }
-            // color after gradient: e.g. "linear-gradient(...) , blue"
         }
-        let mut pp = Parser::new(&part);
-        if let Some(g) = parse_gradient(&mut pp, env) {
-            layers.push(BackgroundLayer {
-                color: None,
-                image: Some(crate::values::BackgroundImage::Gradient(g)),
-            });
-            continue;
+        // Position keywords/lengths from the remaining words.
+        let mut pos_words: Vec<&str> = Vec::new();
+        if image.is_none() {
+            // All remaining words are either a color or position parts.
+            for w in &words {
+                let lw = w.to_ascii_lowercase();
+                if matches!(
+                    lw.as_str(),
+                    "left" | "right" | "top" | "bottom" | "center"
+                ) {
+                    pos_words.push(w);
+                } else if parse_lenpct_str(w, env).is_some() {
+                    pos_words.push(w);
+                }
+            }
+            if pos_words.len() != words.len() {
+                // Non-position words remain: treat joined leftovers as color.
+                let leftover: Vec<&str> = words
+                    .iter()
+                    .filter(|w| !pos_words.contains(w))
+                    .copied()
+                    .collect();
+                let lt = leftover.join(" ");
+                if !lt.is_empty() {
+                    if let Some(c) = parse_color_str(&lt, env) {
+                        color = Some(c);
+                    }
+                }
+            }
         }
-        if let Some(u) = extract_url(&part) {
-            layers.push(BackgroundLayer {
-                color: None,
-                image: Some(crate::values::BackgroundImage::Url(u)),
-            });
-            continue;
+        if !pos_words.is_empty() {
+            if let Some(p) = parse_bg_position(&pos_words.join(" "), env) {
+                position = p;
+                have_pos = true;
+            }
         }
-        if let Some(c) = parse_color_str(&part, env) {
-            color = Some(c);
+        let _ = have_pos;
+        if color.is_none() {
+            if let Some(c) = parse_color_str(&rest, env) {
+                if image.is_none() && pos_words.is_empty() {
+                    color = Some(c);
+                }
+            }
         }
-        // size/position/repeat parts are ignored in shorthand v0.1
+        if image.is_none() && !layers.is_empty() {
+            continue; // color-only extra segment
+        }
+        layers.push(BackgroundLayer {
+            color: None,
+            image,
+            size,
+            position,
+            repeat,
+        });
     }
     if color.is_none() && layers.is_empty() {
         return None;
     }
-    layers.push(BackgroundLayer { color, image: None });
+    layers.push(BackgroundLayer::color_only(color));
     Some(ParsedValue::BgLayers(layers))
+}
+
+fn parse_bg_sizes(raw: &str, env: &ValueEnv) -> Option<Vec<BgSize>> {
+    let out: Vec<BgSize> = split_commas(raw)
+        .iter()
+        .filter_map(|p| parse_bg_size(p, env))
+        .collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn parse_bg_size(s: &str, env: &ValueEnv) -> Option<BgSize> {
+    let t = s.trim().to_ascii_lowercase();
+    if t == "cover" {
+        return Some(BgSize::Cover);
+    }
+    if t == "contain" {
+        return Some(BgSize::Contain);
+    }
+    let parts: Vec<&str> = t.split_ascii_whitespace().collect();
+    let dim = |w: &str| -> Option<BgDim> {
+        if w == "auto" {
+            Some(BgDim::Auto)
+        } else {
+            parse_lenpct_str(w, env).map(BgDim::LenPct)
+        }
+    };
+    match parts.len() {
+        1 => dim(parts[0]).map(|d| BgSize::Explicit(d, BgDim::Auto)),
+        2 => {
+            let a = dim(parts[0]);
+            let b = dim(parts[1]);
+            match (a, b) {
+                (Some(a), Some(b)) => Some(BgSize::Explicit(a, b)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_bg_positions(raw: &str, env: &ValueEnv) -> Option<Vec<[LenPct; 2]>> {
+    let out: Vec<[LenPct; 2]> = split_commas(raw)
+        .iter()
+        .filter_map(|p| parse_bg_position(p, env))
+        .collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn parse_bg_position(s: &str, env: &ValueEnv) -> Option<[LenPct; 2]> {
+    let t = s.trim().to_ascii_lowercase();
+    let kw = |w: &str| -> Option<LenPct> {
+        Some(match w {
+            "left" | "top" => LenPct::Pct(0.0),
+            "center" => LenPct::Pct(0.5),
+            "right" | "bottom" => LenPct::Pct(1.0),
+            _ => return None,
+        })
+    };
+    let mut parts = t.split_ascii_whitespace();
+    let x = parts.next()?;
+    let y = parts.next().unwrap_or("center");
+    // Keyword forms may be swapped ("top center"); normalize by known sets.
+    let xk = kw(x).or_else(|| parse_lenpct_str(x, env));
+    let yk = kw(y).or_else(|| parse_lenpct_str(y, env));
+    match (xk, yk) {
+        (Some(a), Some(b)) => {
+            // If the first token is a vertical keyword and second horizontal,
+            // accept the swapped order (approximation: keep as written).
+            Some([a, b])
+        }
+        _ => None,
+    }
+}
+
+fn parse_bg_repeats(raw: &str) -> Option<Vec<BgRepeat>> {
+    let out: Vec<BgRepeat> = split_commas(raw)
+        .iter()
+        .filter_map(|p| match p.trim().to_ascii_lowercase().as_str() {
+            "repeat-x" => Some(BgRepeat::RepeatX),
+            "repeat-y" => Some(BgRepeat::RepeatY),
+            "no-repeat" => Some(BgRepeat::NoRepeat),
+            "repeat" => Some(BgRepeat::Repeat),
+            "space" | "round" => Some(BgRepeat::Repeat),
+            _ => None,
+        })
+        .collect();
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// Split on whitespace but keep parenthesized groups (color functions) whole.
+fn split_ws_paren_aware(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for c in s.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Parse `border[-top|-right|-bottom|-left]` / `outline`: width? style? color?
+fn parse_border_shorthand(raw: &str, env: &ValueEnv) -> Option<BorderSpec> {
+    let mut spec = BorderSpec {
+        width: 0.0,
+        style: BorderStyleKind::None,
+        color: None,
+    };
+    let mut have_width = false;
+    for w in split_ws_paren_aware(raw) {
+        let lw = w.to_ascii_lowercase();
+        if let Some(k) = match lw.as_str() {
+            "none" => Some(BorderStyleKind::None),
+            "hidden" => Some(BorderStyleKind::Hidden),
+            "solid" => Some(BorderStyleKind::Solid),
+            "double" => Some(BorderStyleKind::Double),
+            "dotted" => Some(BorderStyleKind::Dotted),
+            "dashed" => Some(BorderStyleKind::Dashed),
+            "groove" => Some(BorderStyleKind::Groove),
+            "ridge" => Some(BorderStyleKind::Ridge),
+            "inset" => Some(BorderStyleKind::Inset),
+            "outset" => Some(BorderStyleKind::Outset),
+            _ => None,
+        } {
+            spec.style = k;
+            continue;
+        }
+        if let Some(c) = parse_color_str(&w, env) {
+            spec.color = Some(c);
+            continue;
+        }
+        if let Some(width) = border_width_token(&lw, env) {
+            spec.width = width;
+            have_width = true;
+        }
+    }
+    if spec.style.paints() {
+        if !have_width {
+            spec.width = 3.0; // CSS `medium`
+        }
+        if spec.style == BorderStyleKind::None || spec.style == BorderStyleKind::Hidden {
+            spec.width = 0.0;
+        }
+        if spec.color.is_none() {
+            spec.color = env.current_color;
+        }
+    } else {
+        spec.width = 0.0;
+    }
+    Some(spec)
+}
+
+fn border_width_token(w: &str, env: &ValueEnv) -> Option<f32> {
+    match w {
+        "thin" => Some(1.0),
+        "medium" => Some(3.0),
+        "thick" => Some(5.0),
+        _ => parse_lenpct_str(w, env).map(|l| l.resolve(0.0)),
+    }
+}
+
+fn parse_border_widths(raw: &str, env: &ValueEnv) -> Option<[f32; 4]> {
+    let one = |w: &str| -> f32 {
+        border_width_token(&w.to_ascii_lowercase(), env).unwrap_or(3.0)
+    };
+    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    Some(match parts.len() {
+        1 => [one(parts[0]); 4],
+        2 => [one(parts[0]), one(parts[1]), one(parts[0]), one(parts[1])],
+        3 => [one(parts[0]), one(parts[1]), one(parts[2]), one(parts[1])],
+        4 => [
+            one(parts[0]),
+            one(parts[1]),
+            one(parts[2]),
+            one(parts[3]),
+        ],
+        _ => return None,
+    })
+}
+
+fn parse_border_styles(raw: &str) -> Option<[BorderStyleKind; 4]> {
+    let one = |w: &str| match w.to_ascii_lowercase().as_str() {
+        "none" => BorderStyleKind::None,
+        "hidden" => BorderStyleKind::Hidden,
+        "double" => BorderStyleKind::Double,
+        "dotted" => BorderStyleKind::Dotted,
+        "dashed" => BorderStyleKind::Dashed,
+        "groove" => BorderStyleKind::Groove,
+        "ridge" => BorderStyleKind::Ridge,
+        "inset" => BorderStyleKind::Inset,
+        "outset" => BorderStyleKind::Outset,
+        _ => BorderStyleKind::Solid,
+    };
+    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    Some(match parts.len() {
+        1 => [one(parts[0]); 4],
+        2 => [one(parts[0]), one(parts[1]), one(parts[0]), one(parts[1])],
+        3 => [one(parts[0]), one(parts[1]), one(parts[2]), one(parts[1])],
+        4 => [
+            one(parts[0]),
+            one(parts[1]),
+            one(parts[2]),
+            one(parts[3]),
+        ],
+        _ => return None,
+    })
+}
+
+fn parse_text_decor(raw: &str, env: &ValueEnv) -> Option<TextDecorSpec> {
+    let mut spec = TextDecorSpec {
+        underline: false,
+        overline: false,
+        line_through: false,
+        color: None,
+        thickness: None,
+    };
+    let mut none = false;
+    for w in raw.split_ascii_whitespace() {
+        let lw = w.to_ascii_lowercase();
+        match lw.as_str() {
+            "underline" => spec.underline = true,
+            "overline" => spec.overline = true,
+            "line-through" => spec.line_through = true,
+            "none" => none = true,
+            "auto" | "from-font" | "solid" | "double" | "dotted" | "dashed" | "wavy" => {}
+            _ => {
+                if spec.color.is_none() {
+                    if let Some(c) = parse_color_str(w, env) {
+                        spec.color = Some(c);
+                        continue;
+                    }
+                }
+                if spec.thickness.is_none() {
+                    if let Some(l) = parse_lenpct_str(w, env) {
+                        spec.thickness = Some(l.resolve(env.font_size));
+                    }
+                }
+            }
+        }
+    }
+    if none {
+        spec.underline = false;
+        spec.overline = false;
+        spec.line_through = false;
+    }
+    Some(spec)
+}
+
+fn parse_vertical_align(raw: &str, env: &ValueEnv) -> Option<VAlign> {
+    let t = raw.trim().to_ascii_lowercase();
+    Some(match t.as_str() {
+        "baseline" => VAlign::Baseline,
+        "sub" => VAlign::Sub,
+        "super" => VAlign::Super,
+        "top" => VAlign::Top,
+        "bottom" => VAlign::Bottom,
+        "middle" => VAlign::Middle,
+        "text-top" => VAlign::TextTop,
+        "text-bottom" => VAlign::TextBottom,
+        _ => {
+            let l = parse_lenpct_str(&t, env)?;
+            VAlign::Shift(l.resolve(env.font_size))
+        }
+    })
 }
 
 fn parse_shadow_list(raw: &str, env: &ValueEnv) -> Option<Vec<Shadow>> {
@@ -1343,7 +1886,7 @@ fn parse_filter_list(raw: &str, env: &ValueEnv) -> Option<Vec<FilterFn>> {
     Some(fns)
 }
 
-fn parse_clip_path(raw: &str, env: &ValueEnv) -> Option<ClipPath> {
+fn parse_clip_path(raw: &str, _env: &ValueEnv) -> Option<ClipPath> {
     let t = raw.trim();
     if t.eq_ignore_ascii_case("none") {
         return None;
@@ -1471,7 +2014,7 @@ fn parse_time(s: &str) -> f32 {
     }
 }
 
-fn parse_easing(s: &str) -> Easing {
+pub fn parse_easing(s: &str) -> Easing {
     let t = s.trim().to_ascii_lowercase();
     match t.as_str() {
         "linear" => Easing::Linear,
@@ -1493,15 +2036,47 @@ fn parse_easing(s: &str) -> Easing {
                 }
             } else if t.starts_with("steps(") {
                 let inner = t.trim_start_matches("steps(").trim_end_matches(')');
-                let count = inner
-                    .split(',')
-                    .next()
-                    .and_then(|v| v.trim().parse::<u32>().ok())
-                    .unwrap_or(1);
+                let mut count = 1u32;
+                let mut jump_end = true;
+                let mut jump_start = false;
+                for (i, part) in inner.split(',').enumerate() {
+                    let p = part.trim();
+                    if i == 0 {
+                        count = p.parse::<u32>().unwrap_or(1).max(1);
+                    } else {
+                        match p {
+                            "jump-start" => {
+                                jump_start = true;
+                                jump_end = false;
+                            }
+                            "jump-end" => {
+                                jump_end = true;
+                                jump_start = false;
+                            }
+                            "jump-none" => {
+                                jump_start = false;
+                                jump_end = false;
+                            }
+                            "jump-both" => {
+                                jump_start = true;
+                                jump_end = true;
+                            }
+                            "start" => {
+                                jump_start = true;
+                                jump_end = false;
+                            }
+                            "end" => {
+                                jump_end = true;
+                                jump_start = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 Easing::Steps {
                     count,
-                    jump_end: true,
-                    jump_start: false,
+                    jump_end,
+                    jump_start,
                 }
             } else {
                 Easing::Ease
@@ -1797,15 +2372,29 @@ fn parse_track(parser: &mut Parser, env: &ValueEnv) -> Option<Track> {
     })
 }
 
-fn parse_grid_line(raw: &str) -> Option<GridLine> {
-    let t = raw.trim().to_ascii_lowercase();
-    if t.eq_ignore_ascii_case("auto") {
-        return Some(GridLine::Auto);
+fn parse_grid_line(raw: &str) -> Option<GridPlacement> {
+    let one = |s: &str| -> Option<GridLine> {
+        let t = s.trim().to_ascii_lowercase();
+        if t == "auto" || t.is_empty() {
+            return Some(GridLine::Auto);
+        }
+        if let Some(rest) = t.strip_prefix("span") {
+            let n = rest.trim().parse::<u32>().unwrap_or(1).max(1);
+            return Some(GridLine::Span(n));
+        }
+        // Named lines ("col-start") are not supported: treat as auto.
+        t.parse::<i32>().ok().map(GridLine::Line).or(Some(GridLine::Auto))
+    };
+    if raw.contains('/') {
+        let (a, b) = raw.split_once('/')?;
+        Some(GridPlacement {
+            start: one(a)?,
+            end: one(b)?,
+        })
+    } else {
+        Some(GridPlacement {
+            start: one(raw)?,
+            end: GridLine::Auto,
+        })
     }
-    if let Some(rest) = t.strip_prefix("span ") {
-        return rest.trim().parse::<u32>().ok().map(GridLine::Span);
-    }
-    // "1 / 3" or "1" or "1 / span 2"
-    let first = t.split('/').next()?.trim();
-    first.parse::<i32>().ok().map(GridLine::Line)
 }

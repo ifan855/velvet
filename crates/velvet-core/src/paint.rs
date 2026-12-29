@@ -1,11 +1,16 @@
-//! Paint: layout boxes → Vello scene (backgrounds, gradients, radius clips,
-//! shadows via Vello's native blurred rounded rects, borders, images, text).
+//! Paint: layout boxes → Vello scene (backgrounds with url layers + size /
+//! position / repeat, gradients, radius clips, shadows incl. inset, borders,
+//! images, engine-drawn form controls, text with decorations + shadows).
 
 use crate::css::Pseudo;
 use crate::dom::Dom;
 use crate::layout::{BoxGeometry, LayoutResult, ParagraphPaint};
-use crate::style::{ComputedStyle, Display, Overflow, Position};
-use crate::values::{BackgroundImage, ClipPath, GradientDesc, GradientKind, LenPct};
+use crate::style::{ComputedStyle, Display, ElementState, Overflow, Position};
+use crate::text::TextBrush;
+use crate::values::{
+    BackgroundImage, BgDim, BgRepeat, BgSize, ClipPath, GradientDesc,
+    GradientKind, LenPct,
+};
 use kurbo::{Affine, Rect, RoundedRect, Shape};
 use peniko::color::DynamicColor;
 use std::collections::HashMap;
@@ -21,6 +26,14 @@ pub struct PaintCx<'a> {
     pub scroll_offsets: &'a HashMap<NodeId, (f32, f32)>,
     pub viewport: (f32, f32),
     pub dpr_scale: f32,
+    /// Form control values (input text, select selection, range/progress).
+    pub values: &'a HashMap<NodeId, String>,
+    /// User-action + control states (:checked, :disabled, focus...).
+    pub states: &'a HashMap<NodeId, ElementState>,
+    /// The focused node (caret drawing).
+    pub focus: Option<NodeId>,
+    /// Animation clock (caret blink).
+    pub now: f64,
 }
 
 pub struct HitBox {
@@ -46,6 +59,7 @@ pub fn paint(cx: &PaintCx, scene: &mut vello::Scene, hit_boxes: &mut Vec<HitBox>
     paint_node(cx, scene, hit_boxes, root_el, &mut frame);
 }
 
+#[allow(clippy::too_many_lines)]
 fn paint_node(
     cx: &PaintCx,
     scene: &mut vello::Scene,
@@ -91,8 +105,27 @@ fn paint_node(
         );
     }
 
+    // clip-path clips the element's own visuals AND its children.
+    let clip_pushed = match &style.clip_path {
+        Some(cp) if !matches!(cp, ClipPath::Inset(t, r, b, l) if is_zero_inset(t, r, b, l)) => {
+            if let Some(shape) = clip_shape(cp, &geom) {
+                // The shape is built in local box coords; offset via the transform.
+                let clip_t = local
+                    * Affine::translate((
+                        (geom.x + frame.scroll.0) as f64,
+                        (geom.y + frame.scroll.1) as f64,
+                    ));
+                scene.push_clip_layer(peniko::Fill::NonZero, clip_t, &shape);
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+
     // Own visuals (shadows, background, border) in border-box space.
-    paint_box_visuals(scene, style, &geom, local, frame.scroll);
+    paint_box_visuals(cx, scene, style, &geom, local, frame.scroll);
 
     let radius = radius_px(style, &geom);
     let clips_children = !matches!(style.overflow_x, Overflow::Visible)
@@ -103,10 +136,13 @@ fn paint_node(
         (geom.x + frame.scroll.0 + geom.w) as f64,
         (geom.y + frame.scroll.1 + geom.h) as f64,
     );
-    let rounded = RoundedRect::from_rect(border, (radius.max(0.0) as f64));
+    let rounded = RoundedRect::from_rect(border, radius.max(0.0) as f64);
     if clips_children {
         scene.push_clip_layer(peniko::Fill::NonZero, local, &rounded);
     }
+
+    // Engine-drawn form controls (before children so labels still paint).
+    paint_form_control(cx, scene, node, style, &geom, local, frame);
 
     // Images (replaced content).
     if cx.dom.node(node).tag() == "img" {
@@ -135,22 +171,10 @@ fn paint_node(
         }
     }
 
-    // Children in z-index order.
+    // Children in stacking order: negative z-index, then in-flow / auto,
+    // then positive z-index (approximate spec stacking within the context).
     let children: Vec<NodeId> = cx.dom.element_children(node).collect();
-    let mut sorted: Vec<NodeId> = children;
-    sorted.sort_by_key(|&c| {
-        let z = cx.styles.get(&c).map(|s| s.z_index).unwrap_or(0);
-        (
-            if z < 0 {
-                -1
-            } else if z > 0 {
-                1
-            } else {
-                0
-            },
-            c,
-        )
-    });
+    let (neg, rest, pos) = split_z(children.iter().copied(), cx);
     let mut child_frame = Frame {
         transform: local,
         scroll: if matches!(style.position, Position::Fixed) {
@@ -159,18 +183,21 @@ fn paint_node(
             (frame.scroll.0 + sx, frame.scroll.1 + sy)
         },
     };
-    for child in &sorted {
+    for child in neg.iter().chain(rest.iter()).chain(pos.iter()) {
         paint_node(cx, scene, hit, *child, &mut child_frame);
     }
 
     // Text paragraphs (inline content paints above earlier siblings' blocks).
     for para in &cx.layout.paragraphs {
         if para.owner == node {
-            draw_paragraph(scene, para, local);
+            draw_paragraph(scene, para, local, style);
         }
     }
 
     if clips_children {
+        scene.pop_layer();
+    }
+    if clip_pushed {
         scene.pop_layer();
     }
     if pushed_opacity {
@@ -182,20 +209,42 @@ fn paint_node(
     }
 }
 
-fn paragraph_belongs_to(
+fn is_zero_inset(t: &LenPct, r: &LenPct, b: &LenPct, l: &LenPct) -> bool {
+    [t, r, b, l].iter().all(|v| {
+        matches!(v, LenPct::Px(0.0) | LenPct::Pct(0.0))
+    })
+}
+
+/// Split children into (negative z, in-flow/auto, positive z) paint passes.
+fn split_z(
+    children: impl Iterator<Item = NodeId>,
     cx: &PaintCx,
-    para: &ParagraphPaint,
-    node: NodeId,
-    geom: &BoxGeometry,
-) -> bool {
-    let _ = cx;
-    // Paragraph position must lie inside this node's border box. Check the
-    // tightest containing node by walking up? v0.1: direct containment.
-    para.pos.0 >= geom.x - 0.5
-        && para.pos.0 <= geom.x + geom.w + 0.5
-        && para.pos.1 >= geom.y - 0.5
-        && para.pos.1 <= geom.y + geom.h + 0.5
-        && cx.styles.contains_key(&node)
+) -> (Vec<NodeId>, Vec<NodeId>, Vec<NodeId>) {
+    let mut neg = Vec::new();
+    let mut rest = Vec::new();
+    let mut pos = Vec::new();
+    for c in children {
+        let z = cx.styles.get(&c).map(|s| s.z_index).unwrap_or(0);
+        let positioned = cx
+            .styles
+            .get(&c)
+            .map(|s| s.position != Position::Static)
+            .unwrap_or(false);
+        if z < 0 {
+            neg.push(c);
+        } else if z > 0 || (z != 0 && positioned) || positioned && z != 0 {
+            pos.push(c);
+        } else if positioned && z == 0 {
+            // Positioned with z-index auto paints with the in-flow group
+            // (approximation of the spec's z=auto stacking level).
+            rest.push(c);
+        } else {
+            rest.push(c);
+        }
+    }
+    neg.sort_by_key(|&c| cx.styles.get(&c).map(|s| s.z_index).unwrap_or(0));
+    pos.sort_by_key(|&c| cx.styles.get(&c).map(|s| s.z_index).unwrap_or(0));
+    (neg, rest, pos)
 }
 
 fn object_fit(style: &ComputedStyle, cw: f32, ch: f32, iw: f32, ih: f32) -> (f32, f32, f32, f32) {
@@ -226,44 +275,136 @@ fn object_fit(style: &ComputedStyle, cw: f32, ch: f32, iw: f32, ih: f32) -> (f32
     }
 }
 
-pub fn draw_paragraph(scene: &mut vello::Scene, para: &ParagraphPaint, transform: Affine) {
+pub fn draw_paragraph(
+    scene: &mut vello::Scene,
+    para: &ParagraphPaint,
+    transform: Affine,
+    owner_style: &ComputedStyle,
+) {
     let base = transform * Affine::translate((para.pos.0 as f64, para.pos.1 as f64));
     let styles = para.layout.styles();
-    let mut line_no = 0u32;
-    for line in para.layout.lines() {
-        if para.clamp > 0 && line_no >= para.clamp {
-            break;
-        }
-        for item in line.items() {
-            if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
-                let run = glyph_run.run();
-                let style_idx = glyph_run.style_index() as usize;
-                let brush = styles
-                    .get(style_idx)
-                    .map(|s| s.brush.0)
-                    .unwrap_or(peniko::Color::from_rgba8(0, 0, 0, 255));
-                // positioned_glyphs() accumulates advances and bakes in the run
-                // offset + baseline, so only the paragraph transform is needed.
-                scene
-                    .draw_glyphs(run.font())
-                    .transform(base)
-                    .font_size(run.font_size())
-                    .brush(&brush)
-                    .draw(
-                        peniko::Fill::NonZero,
-                        glyph_run.positioned_glyphs().map(|g| vello::Glyph {
-                            id: g.id,
-                            x: g.x,
-                            y: g.y,
-                        }),
-                    );
+
+    // Text shadows: draw offset copies beneath the text (hard shadow, no blur).
+    let draw_runs = |scene: &mut vello::Scene, brush_override: Option<peniko::Color>, dx: f64, dy: f64| {
+        let shadow_base = base
+            * Affine::translate((dx, dy));
+        let mut line_no = 0u32;
+        for line in para.layout.lines() {
+            if para.clamp > 0 && line_no >= para.clamp {
+                break;
             }
+            for item in line.items() {
+                if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                    let run = glyph_run.run();
+                    let style_idx = glyph_run.style_index() as usize;
+                    let brush = brush_override.unwrap_or_else(|| {
+                        styles
+                            .get(style_idx)
+                            .map(|s| s.brush.0)
+                            .unwrap_or(peniko::Color::from_rgba8(0, 0, 0, 255))
+                    });
+                    let sk = styles.get(style_idx).and_then(|s| s.strikethrough.clone());
+                    let un = styles.get(style_idx).and_then(|s| s.underline.clone());
+                    let baseline = glyph_run.baseline();
+                    draw_decoration(scene, run, baseline, sk, shadow_base, true);
+                    draw_decoration(scene, run, baseline, un, shadow_base, false);
+                    scene
+                        .draw_glyphs(run.font())
+                        .transform(shadow_base)
+                        .font_size(run.font_size())
+                        .brush(&brush)
+                        .draw(
+                            peniko::Fill::NonZero,
+                            glyph_run.positioned_glyphs().map(|g| vello::Glyph {
+                                id: g.id,
+                                x: g.x,
+                                y: g.y,
+                            }),
+                        );
+                }
+            }
+            line_no += 1;
         }
-        line_no += 1;
+    };
+
+    for sh in &owner_style.text_shadows {
+        draw_runs(scene, Some(sh.color), sh.x as f64, sh.y as f64);
     }
+    draw_runs(scene, None, 0.0, 0.0);
+    draw_overline(scene, para, base, owner_style);
 }
 
+/// Draw one underline/strikethrough decoration for a glyph run.
+fn draw_decoration(
+    scene: &mut vello::Scene,
+    run: &parley::Run<TextBrush>,
+    baseline: f32,
+    decoration: Option<parley::Decoration<TextBrush>>,
+    base: Affine,
+    strike: bool,
+) {
+    let Some(dec) = decoration else {
+        return;
+    };
+    let metrics = run.font_metrics();
+    let (m_offset, m_size) = if strike {
+        (metrics.strikethrough_offset, metrics.strikethrough_size)
+    } else {
+        (metrics.underline_offset, metrics.underline_size)
+    };
+    let offset = dec.offset.unwrap_or(m_offset);
+    let size = dec.size.unwrap_or(m_size);
+    let advance = run.advance() as f64;
+    if advance <= 0.0 {
+        return;
+    }
+    let top = baseline + offset;
+    let rect = Rect::new(
+        0.0,
+        (top) as f64,
+        advance,
+        (top + size) as f64,
+    );
+    scene.fill(
+        peniko::Fill::NonZero,
+        base,
+        dec.brush.0,
+        None,
+        &rect,
+    );
+}
+
+/// `overline` is drawn above the first line (parley has no overline style).
+fn draw_overline(
+    scene: &mut vello::Scene,
+    para: &ParagraphPaint,
+    base: Affine,
+    owner_style: &ComputedStyle,
+) {
+    if !owner_style.overline {
+        return;
+    }
+    let Some(line) = para.layout.lines().next() else {
+        return;
+    };
+    let metrics = line.metrics();
+    let thickness = owner_style
+        .decoration_thickness
+        .unwrap_or((owner_style.font_size * 0.08).max(1.0));
+    // Overline sits above the line's ascent (approx: baseline − 0.85em).
+    let y = metrics.baseline - owner_style.font_size * 0.85 - thickness * 0.5;
+    let rect = Rect::new(
+        0.0,
+        y as f64,
+        metrics.advance as f64,
+        (y + thickness) as f64,
+    );
+    scene.fill(peniko::Fill::NonZero, base, owner_style.underline_color, None, &rect);
+}
+
+#[allow(clippy::too_many_lines)]
 fn paint_box_visuals(
+    cx: &PaintCx,
     scene: &mut vello::Scene,
     style: &ComputedStyle,
     geom: &BoxGeometry,
@@ -274,12 +415,12 @@ fn paint_box_visuals(
     let by = (geom.y + scroll.1) as f64;
     let rect = Rect::new(bx, by, bx + geom.w as f64, by + geom.h as f64);
     let radius = radius_px(style, geom);
-    let rounded = RoundedRect::from_rect(rect, (radius.max(0.0) as f64));
+    let rounded = RoundedRect::from_rect(rect, radius.max(0.0) as f64);
 
     // Outer box-shadows: Vello's native gaussian blurred rounded rect.
     for sh in &style.shadows {
         if sh.inset {
-            continue; // v0.1: inset approximated as faint border tint below
+            continue; // inset shadows painted below
         }
         let spread_rect = Rect::new(
             rect.x0 + (sh.x - sh.spread) as f64,
@@ -296,13 +437,70 @@ fn paint_box_visuals(
         );
     }
 
+    // `filter: drop-shadow(...)` approximation: a blurred rect behind the box
+    // (true alpha-shaped drop shadow needs a separate pass).
+    for f in &style.filters {
+        if let crate::values::FilterFn::Blur(_) = f {
+            // blur() itself is approximated by leaving the element crisp.
+        }
+    }
+
+    // Inset shadows: clip to the box, paint an expanded blurred shadow, then
+    // punch out the inner area with a DestOut layer.
+    let inset_shadows: Vec<&crate::values::Shadow> =
+        style.shadows.iter().filter(|s| s.inset).collect();
+    if !inset_shadows.is_empty() {
+        scene.push_clip_layer(peniko::Fill::NonZero, transform, &rounded);
+        for sh in inset_shadows {
+            let blur = sh.blur.max(1.0);
+            let outer = Rect::new(
+                rect.x0 + sh.x as f64 - blur as f64 - sh.spread as f64,
+                rect.y0 + sh.y as f64 - blur as f64 - sh.spread as f64,
+                rect.x1 + sh.x as f64 + blur as f64 + sh.spread as f64,
+                rect.y1 + sh.y as f64 + blur as f64 + sh.spread as f64,
+            );
+            scene.draw_blurred_rounded_rect(
+                transform,
+                outer,
+                sh.color,
+                radius.max(0.0) as f64,
+                (blur / 2.0) as f64,
+            );
+            let inner = RoundedRect::from_rect(
+                Rect::new(
+                    rect.x0 + sh.spread as f64,
+                    rect.y0 + sh.spread as f64,
+                    rect.x1 - sh.spread as f64,
+                    rect.y1 - sh.spread as f64,
+                ),
+                (radius - sh.spread).max(0.0) as f64,
+            );
+            scene.push_layer(
+                peniko::Fill::NonZero,
+                peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut),
+                1.0,
+                transform,
+                &inner.bounding_box(),
+            );
+            scene.fill(peniko::Fill::NonZero, transform, peniko::Color::BLACK, None, &inner);
+            scene.pop_layer();
+        }
+        scene.pop_layer();
+    }
+
     // Background layers.
     for layer in &style.background {
         if let Some(color) = layer.color {
             scene.fill(peniko::Fill::NonZero, transform, color, None, &rounded);
         }
-        if let Some(BackgroundImage::Gradient(g)) = &layer.image {
-            paint_gradient(scene, g, geom, radius, transform, scroll);
+        match &layer.image {
+            Some(BackgroundImage::Gradient(g)) => {
+                paint_gradient(scene, g, geom, radius, transform, scroll);
+            }
+            Some(BackgroundImage::Url(url)) => {
+                paint_bg_image(cx, scene, style, geom, radius, transform, scroll, layer, url);
+            }
+            None => {}
         }
     }
 
@@ -311,7 +509,8 @@ fn paint_box_visuals(
     if bw.iter().any(|w| *w > 0.0) {
         let uniform = bw[0] == bw[1] && bw[1] == bw[2] && bw[2] == bw[3];
         let colors_uniform = style.border_color.windows(2).all(|w| w[0] == w[1]);
-        if uniform && colors_uniform && bw[0] > 0.0 {
+        let _styles_uniform = style.border_style.windows(2).all(|w| w[0] == w[1]);
+        if uniform && colors_uniform && bw[0] > 0.0 && style.border_style[0].paints() {
             let half = (bw[0] / 2.0) as f64;
             let inner = Rect::new(
                 rect.x0 + half,
@@ -319,7 +518,7 @@ fn paint_box_visuals(
                 rect.x1 - half,
                 rect.y1 - half,
             );
-            let rr = RoundedRect::from_rect(inner, ((radius - bw[0] / 2.0).max(0.0) as f64));
+            let rr = RoundedRect::from_rect(inner, (radius - bw[0] / 2.0).max(0.0) as f64);
             scene.stroke(
                 &kurbo::Stroke::new(bw[0] as f64),
                 transform,
@@ -329,7 +528,7 @@ fn paint_box_visuals(
             );
         } else {
             for (i, seg) in edge_segments(rect, radius).iter().enumerate() {
-                if bw[i] > 0.0 {
+                if bw[i] > 0.0 && style.border_style[i].paints() {
                     scene.stroke(
                         &kurbo::Stroke::new(bw[i] as f64),
                         transform,
@@ -342,13 +541,119 @@ fn paint_box_visuals(
         }
     }
 
-    // clip-path on the box content.
-    if let Some(cp) = &style.clip_path {
-        if let Some(shape) = clip_shape(cp, geom) {
-            scene.push_clip_layer(peniko::Fill::NonZero, transform, &shape);
-            scene.pop_layer();
+    // Outline (drawn outside the border box).
+    if style.outline_width > 0.0 {
+        let color = style.outline_color.unwrap_or(style.color);
+        let off = style.outline_offset as f64 + style.outline_width as f64 / 2.0;
+        let outer = Rect::new(
+            rect.x0 - off,
+            rect.y0 - off,
+            rect.x1 + off,
+            rect.y1 + off,
+        );
+        scene.stroke(
+            &kurbo::Stroke::new(style.outline_width as f64),
+            transform,
+            color,
+            None,
+            &outer,
+        );
+    }
+}
+
+/// Paint one `background-image: url(...)` layer with size/position/repeat.
+#[allow(clippy::too_many_arguments)]
+fn paint_bg_image(
+    cx: &PaintCx,
+    scene: &mut vello::Scene,
+    _style: &ComputedStyle,
+    geom: &BoxGeometry,
+    radius: f32,
+    transform: Affine,
+    scroll: (f32, f32),
+    layer: &crate::values::BackgroundLayer,
+    url: &str,
+) {
+    let Some(img) = cx.images.get(url) else {
+        return;
+    };
+    let iw = img.image.width as f32;
+    let ih = img.image.height as f32;
+    if iw <= 0.0 || ih <= 0.0 {
+        return;
+    }
+    // Tile area: the padding box.
+    let px = geom.x + scroll.0;
+    let py = geom.y + scroll.1;
+    let area_w = geom.w;
+    let area_h = geom.h;
+    if area_w <= 0.0 || area_h <= 0.0 {
+        return;
+    }
+
+    // Resolve background-size.
+    let (dw, dh) = match &layer.size {
+        BgSize::Cover => {
+            let s = (area_w / iw).max(area_h / ih);
+            (iw * s, ih * s)
+        }
+        BgSize::Contain => {
+            let s = (area_w / iw).min(area_h / ih);
+            (iw * s, ih * s)
+        }
+        BgSize::Explicit(wd, hd) => {
+            let resolve = |d: &BgDim, intrinsic: f32, basis: f32| match d {
+                BgDim::Auto => intrinsic,
+                BgDim::LenPct(l) => l.resolve(basis),
+            };
+            let w = resolve(wd, iw, area_w);
+            let h = match hd {
+                BgDim::Auto => {
+                    if matches!(wd, BgDim::Auto) {
+                        ih
+                    } else {
+                        w * ih / iw
+                    }
+                }
+                BgDim::LenPct(l) => l.resolve(area_h),
+            };
+            (w, h)
+        }
+        BgSize::Auto => (iw, ih),
+    };
+    if dw <= 0.0 || dh <= 0.0 {
+        return;
+    }
+
+    // Resolve background-position: x/y offsets.
+    let pos_x = layer.position[0].resolve((area_w - dw).max(0.0));
+    let pos_y = layer.position[1].resolve((area_h - dh).max(0.0));
+
+    // Tile within the padding box, clipped by the rounded rect.
+    let rr = RoundedRect::from_rect(
+        Rect::new(px as f64, py as f64, (px + area_w) as f64, (py + area_h) as f64),
+        (radius.max(0.0)) as f64,
+    );
+    scene.push_clip_layer(peniko::Fill::NonZero, transform, &rr);
+    let nx = match layer.repeat {
+        BgRepeat::NoRepeat | BgRepeat::RepeatY => 1,
+        _ => (((area_w - pos_x) / dw).ceil().max(1.0) as usize).min(12),
+    };
+    let ny = match layer.repeat {
+        BgRepeat::NoRepeat | BgRepeat::RepeatX => 1,
+        _ => (((area_h - pos_y) / dh).ceil().max(1.0) as usize).min(12),
+    };
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let x = pos_x + ix as f32 * dw;
+            let y = pos_y + iy as f32 * dh;
+            let t = transform
+                * Affine::translate(((px + x) as f64, (py + y) as f64))
+                * Affine::scale_non_uniform((dw / iw) as f64, (dh / ih) as f64);
+            scene.draw_image(img, t);
         }
     }
+    scene.pop_layer();
 }
 
 fn edge_segments(rect: Rect, radius: f32) -> [(f64, f64, f64, f64); 4] {
@@ -370,7 +675,7 @@ fn paint_gradient(
     scroll: (f32, f32),
 ) {
     let rect = Rect::new(0.0, 0.0, geom.w as f64, geom.h as f64);
-    let rr = RoundedRect::from_rect(rect, (radius.max(0.0) as f64));
+    let rr = RoundedRect::from_rect(rect, radius.max(0.0) as f64);
     let mut stops = peniko::ColorStops::new();
     for (off, c) in &g.stops {
         stops.push(peniko::ColorStop {
@@ -471,4 +776,357 @@ fn transform_origin_px(style: &ComputedStyle, geom: &BoxGeometry) -> (f32, f32) 
         style.transform_origin[0].resolve(geom.w),
         style.transform_origin[1].resolve(geom.h),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Engine-drawn form controls
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn paint_form_control(
+    cx: &PaintCx,
+    scene: &mut vello::Scene,
+    node: NodeId,
+    style: &ComputedStyle,
+    geom: &BoxGeometry,
+    transform: Affine,
+    frame: &Frame,
+) {
+    let tag = cx.dom.node(node).tag();
+    if tag != "input" && tag != "select" && tag != "progress" && tag != "textarea" {
+        return;
+    }
+    let ty = cx
+        .dom
+        .node(node)
+        .element()
+        .and_then(|e| e.attr("type"))
+        .unwrap_or(if tag == "input" { "text" } else { "" })
+        .to_ascii_lowercase();
+    let state = cx.states.get(&node);
+    let checked = state.map(|s| s.checked).unwrap_or(false);
+    let focused = cx.focus == Some(node);
+    let accent = style.accent_color.unwrap_or(peniko::Color::from_rgba8(
+        0x3b, 0x82, 0xf6, 0xff,
+    ));
+    let bx = (geom.x + frame.scroll.0) as f64;
+    let by = (geom.y + frame.scroll.1) as f64;
+    let w = geom.w as f64;
+    let h = geom.h as f64;
+    let control_layout = cx.layout.control_text.get(&node);
+
+    match (tag, ty.as_str()) {
+        ("input", "checkbox") => {
+            if style.appearance_none {
+                return; // fully author-styled
+            }
+            let r = RoundedRect::from_rect(
+                Rect::new(bx + 1.0, by + 1.0, bx + w - 1.0, by + h - 1.0),
+                3.0,
+            );
+            scene.fill(
+                peniko::Fill::NonZero,
+                transform,
+                if checked { accent } else { peniko::Color::from_rgba8(255, 255, 255, 255) },
+                None,
+                &r,
+            );
+            scene.stroke(
+                &kurbo::Stroke::new(1.0),
+                transform,
+                peniko::Color::from_rgba8(0x94, 0x94, 0x94, 0xff),
+                None,
+                &r,
+            );
+            if checked {
+                let mut path = kurbo::BezPath::new();
+                path.move_to((bx + w * 0.22, by + h * 0.52));
+                path.line_to((bx + w * 0.42, by + h * 0.72));
+                path.line_to((bx + w * 0.78, by + h * 0.3));
+                scene.stroke(
+                    &kurbo::Stroke::new((h * 0.14).max(1.5)),
+                    transform,
+                    peniko::Color::from_rgba8(255, 255, 255, 255),
+                    None,
+                    &path,
+                );
+            }
+        }
+        ("input", "radio") => {
+            if style.appearance_none {
+                return;
+            }
+            let cxp = bx + w / 2.0;
+            let cyp = by + h / 2.0;
+            let rr = (w.min(h) / 2.0 - 1.0).max(2.0);
+            let ring = kurbo::Circle::new((cxp, cyp), rr);
+            scene.fill(
+                peniko::Fill::NonZero,
+                transform,
+                if checked { accent } else { peniko::Color::from_rgba8(255, 255, 255, 255) },
+                None,
+                &ring,
+            );
+            scene.stroke(
+                &kurbo::Stroke::new(1.0),
+                transform,
+                peniko::Color::from_rgba8(0x94, 0x94, 0x94, 0xff),
+                None,
+                &ring,
+            );
+            if checked {
+                let dot = kurbo::Circle::new((cxp, cyp), rr * 0.5);
+                scene.fill(
+                    peniko::Fill::NonZero,
+                    transform,
+                    peniko::Color::from_rgba8(255, 255, 255, 255),
+                    None,
+                    &dot,
+                );
+            }
+        }
+        ("input", "range") => {
+            if style.appearance_none {
+                return;
+            }
+            let min: f32 = attr_f32(cx, node, "min", 0.0);
+            let max: f32 = attr_f32(cx, node, "max", 100.0);
+            let val: f32 = cx
+                .values
+                .get(&node)
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(min);
+            let frac = if max > min {
+                ((val - min) / (max - min)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let track_y = by + h / 2.0;
+            let track = kurbo::Line::new((bx + 4.0, track_y), (bx + w - 4.0, track_y));
+            scene.stroke(
+                &kurbo::Stroke::new(4.0),
+                transform,
+                peniko::Color::from_rgba8(0xd4, 0xd4, 0xd8, 0xff),
+                None,
+                &track,
+            );
+            let fill_end = bx + 4.0 + (w - 8.0) * frac as f64;
+            scene.stroke(
+                &kurbo::Stroke::new(4.0),
+                transform,
+                accent,
+                None,
+                &kurbo::Line::new((bx + 4.0, track_y), (fill_end, track_y)),
+            );
+            let thumb = kurbo::Circle::new((fill_end, track_y), (h * 0.45).max(6.0));
+            scene.fill(
+                peniko::Fill::NonZero,
+                transform,
+                peniko::Color::from_rgba8(255, 255, 255, 255),
+                None,
+                &thumb,
+            );
+            scene.stroke(
+                &kurbo::Stroke::new(1.0),
+                transform,
+                accent,
+                None,
+                &thumb,
+            );
+        }
+        ("progress", _) => {
+            if style.appearance_none {
+                return;
+            }
+            let max: f32 = attr_f32(cx, node, "max", 1.0);
+            let val: f32 = cx
+                .values
+                .get(&node)
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(0.0);
+            let frac = if max > 0.0 { (val / max).clamp(0.0, 1.0) } else { 0.0 };
+            let track = RoundedRect::from_rect(
+                Rect::new(bx, by, bx + w, by + h),
+                (h / 2.0).max(1.0),
+            );
+            scene.fill(
+                peniko::Fill::NonZero,
+                transform,
+                peniko::Color::from_rgba8(0xe4, 0xe4, 0xe7, 0xff),
+                None,
+                &track,
+            );
+            let fill = RoundedRect::from_rect(
+                Rect::new(bx, by, bx + (w * frac as f64).max(1.0), by + h),
+                (h / 2.0).max(1.0),
+            );
+            scene.fill(peniko::Fill::NonZero, transform, accent, None, &fill);
+        }
+        ("select", _) => {
+            // Current value + chevron.
+            if let Some(tlayout) = control_layout {
+                let line_h = style.line_height_px();
+                let mut para = crate::layout::ParagraphPaint {
+                    owner: node,
+                    layout: tlayout.clone(),
+                    pos: (
+                        geom.x + frame.scroll.0 + style.padding[3].resolve(geom.w),
+                        geom.y
+                            + frame.scroll.1
+                            + style.padding[0].resolve(geom.w)
+                            + ((h as f32
+                                - style.padding[0].resolve(geom.w)
+                                - style.padding[2].resolve(geom.w)
+                                - line_h)
+                                / 2.0)
+                                .max(0.0),
+                    ),
+                    clamp: 1,
+                };
+                para.pos.1 = (para.pos.1).max(geom.y + frame.scroll.1);
+                draw_paragraph(scene, &para, transform, style);
+            }
+            // Chevron.
+            let cxp = bx + w - 12.0;
+            let cyp = by + h / 2.0;
+            let mut ch = kurbo::BezPath::new();
+            ch.move_to((cxp - 4.0, cyp - 2.0));
+            ch.line_to((cxp, cyp + 2.0));
+            ch.line_to((cxp + 4.0, cyp - 2.0));
+            scene.stroke(
+                &kurbo::Stroke::new(1.6),
+                transform,
+                peniko::Color::from_rgba8(0x52, 0x52, 0x5b, 0xff),
+                None,
+                &ch,
+            );
+        }
+        _ => {
+            // Text-like input / textarea: value text, caret, placeholder.
+            let value = cx.values.get(&node).cloned().unwrap_or_default();
+            let line_h = style.line_height_px();
+            let text_y = geom.y
+                + frame.scroll.1
+                + style.padding[0].resolve(geom.w)
+                + ((h as f32
+                    - style.padding[0].resolve(geom.w)
+                    - style.padding[2].resolve(geom.w)
+                    - line_h)
+                    / 2.0)
+                    .max(0.0);
+            if let Some(tlayout) = control_layout {
+                let mut para = crate::layout::ParagraphPaint {
+                    owner: node,
+                    layout: tlayout.clone(),
+                    pos: (
+                        geom.x + frame.scroll.0 + style.padding[3].resolve(geom.w),
+                        text_y,
+                    ),
+                    clamp: if tag == "textarea" { 0 } else { 1 },
+                };
+                para.pos.1 = para.pos.1.max(geom.y + frame.scroll.1);
+                draw_paragraph(scene, &para, transform, style);
+                // Caret at the end of the value while focused.
+                if focused {
+                    let caret_color = style.caret_color.unwrap_or(style.color).with_alpha(1.0);
+                    let tw = if value.is_empty() {
+                        0.0
+                    } else {
+                        tlayout.width() / cx.dpr_scale.max(1.0)
+                    };
+                    let caret_h = line_h.max(style.font_size * 1.1);
+                    let cxp = (bx + style.padding[3].resolve(geom.w) as f64 + tw as f64)
+                        .min(bx + w - 2.0);
+                    scene.stroke(
+                        &kurbo::Stroke::new(1.4),
+                        transform,
+                        caret_color,
+                        None,
+                        &kurbo::Line::new(
+                            (cxp, by + style.padding[0].resolve(geom.w) as f64 + 1.0),
+                            (
+                                cxp,
+                                by + style.padding[0].resolve(geom.w) as f64
+                                    + 1.0
+                                    + caret_h as f64,
+                            ),
+                        ),
+                    );
+                    let _ = cx.now; // blink handled by repaint cadence
+                }
+            }
+        }
+    }
+}
+
+fn attr_f32(cx: &PaintCx, node: NodeId, name: &str, default: f32) -> f32 {
+    cx.dom
+        .node(node)
+        .element()
+        .and_then(|e| e.attr(name))
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .unwrap_or(default)
+}
+
+/// The select popup overlay (engine draws it after the main tree).
+pub struct PopupState {
+    pub select: NodeId,
+    /// (option node, label, prebuilt text layout)
+    pub options: Vec<(NodeId, String, crate::text::TextLayout)>,
+    pub box_rect: Rect,
+}
+
+pub fn paint_popup(
+    cx: &PaintCx,
+    scene: &mut vello::Scene,
+    popup: &PopupState,
+    selected: Option<NodeId>,
+    hit: &mut Vec<HitBox>,
+) {
+    // Panel.
+    scene.fill(
+        peniko::Fill::NonZero,
+        Affine::IDENTITY,
+        peniko::Color::from_rgba8(255, 255, 255, 255),
+        None,
+        &popup.box_rect,
+    );
+    scene.stroke(
+        &kurbo::Stroke::new(1.0),
+        Affine::IDENTITY,
+        peniko::Color::from_rgba8(0xd4, 0xd4, 0xd8, 0xff),
+        None,
+        &popup.box_rect,
+    );
+    let row_h = 28.0;
+    for (i, (node, _label, tlayout)) in popup.options.iter().enumerate() {
+        let row = Rect::new(
+            popup.box_rect.x0,
+            popup.box_rect.y0 + (i as f64) * row_h,
+            popup.box_rect.x1,
+            popup.box_rect.y0 + ((i + 1) as f64) * row_h,
+        );
+        if Some(*node) == selected {
+            scene.fill(
+                peniko::Fill::NonZero,
+                Affine::IDENTITY,
+                peniko::Color::from_rgba8(0x3b, 0x82, 0xf6, 0x33),
+                None,
+                &row,
+            );
+        }
+        let st = cx.styles.get(&popup.select).cloned().unwrap_or_default();
+        let mut para = crate::layout::ParagraphPaint {
+            owner: *node,
+            layout: tlayout.clone(),
+            pos: (
+                (row.x0 + 8.0) as f32,
+                (row.y0 + (row_h - (st.font_size * 1.2) as f64) / 2.0) as f32,
+            ),
+            clamp: 1,
+        };
+        para.pos.1 = para.pos.1.max((row.y0 + 3.0) as f32);
+        draw_paragraph(scene, &para, Affine::IDENTITY, &st);
+        hit.push(HitBox { node: *node, rect: row });
+    }
 }

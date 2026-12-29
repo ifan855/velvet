@@ -44,4 +44,17 @@ details, summary { display: block; }
 summary { cursor: pointer; }
 progress { display: inline-block; }
 center { display: block; text-align: center; }
+[hidden] { display: none; }
+input[type="checkbox"], input[type="radio"] { width: 14px; height: 14px; }
+input[type="text"], input:not([type]), input[type="password"], input[type="email"],
+input[type="search"], input[type="tel"], input[type="url"], input[type="number"] {
+    min-width: 160px; min-height: 24px; background-color: white;
+    border: 1px solid #999; padding: 2px 6px;
+}
+textarea { min-width: 200px; min-height: 56px; background-color: white;
+    border: 1px solid #999; padding: 2px 6px; }
+select { min-width: 100px; min-height: 24px; background-color: white;
+    border: 1px solid #999; padding: 2px 6px; }
+input[type="range"] { min-width: 120px; min-height: 20px; }
+progress { width: 140px; height: 14px; }
 "#;

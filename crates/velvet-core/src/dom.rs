@@ -106,6 +106,12 @@ impl Node {
             _ => None,
         }
     }
+    pub fn element_mut(&mut self) -> Option<&mut ElementData> {
+        match &mut self.data {
+            NodeData::Element(e) => Some(e),
+            _ => None,
+        }
+    }
     pub fn text(&self) -> Option<&str> {
         match &self.data {
             NodeData::Text(t) => Some(t),

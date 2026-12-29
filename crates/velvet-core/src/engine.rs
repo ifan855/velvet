@@ -7,7 +7,7 @@ use crate::css::{parse_stylesheet, KeyframesRule, Origin, Pseudo, Stylesheet};
 use crate::dom::{Dom, NodeId};
 use crate::html::parse_html;
 use crate::layout::{self, LayoutInputCx, LayoutResult, ParagraphPaint};
-use crate::paint::{paint, HitBox, PaintCx};
+use crate::paint::{paint, paint_popup, HitBox, PaintCx, PopupState};
 use crate::style::{
     compute_styles, CascadeInput, ComputedStyle, ElementState, MatchCandidate, MediaEnv, Sheet,
 };
@@ -32,6 +32,34 @@ pub enum UiEvent {
     },
 }
 
+/// Event phase during dispatch (DOM capture/bubble model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventPhase {
+    Capture,
+    Target,
+    Bubble,
+}
+
+#[derive(Debug, Clone)]
+pub enum EventKind {
+    Click { x: f32, y: f32, value: Option<String> },
+    Input { value: String },
+    Change { value: String },
+}
+
+/// A dispatched event walking the tree through capture → target → bubble.
+/// The handler may set `stop: true` to halt further dispatch.
+#[derive(Debug)]
+pub struct Event {
+    pub kind: EventKind,
+    pub target: NodeId,
+    pub current_target: NodeId,
+    pub phase: EventPhase,
+    pub stop: bool,
+}
+
+type EventHandler = Box<dyn FnMut(&mut Event)>;
+
 pub struct Document {
     pub dom: Dom,
     pub text: TextEngine,
@@ -53,12 +81,17 @@ pub struct Document {
     pub images: HashMap<String, peniko::ImageBrush>,
     pub image_sizes: HashMap<String, (f32, f32)>,
     pub values: HashMap<NodeId, String>,
+    /// Open `<details>` elements (a closed details shows only its summary).
+    pub details_open: std::collections::HashSet<NodeId>,
+    /// Open select popup: (select node, popup paint state).
+    popup: Option<PopupState>,
     hit_boxes: Vec<HitBox>,
     dirty_style: bool,
     dirty_layout: bool,
     now: f64,
     last_hover: Option<NodeId>,
     last_active: Option<NodeId>,
+    event_handler: Option<EventHandler>,
     pub root_font_size: f32,
 }
 
@@ -88,12 +121,15 @@ impl Document {
             images: HashMap::new(),
             image_sizes: HashMap::new(),
             values: HashMap::new(),
+            details_open: std::collections::HashSet::new(),
+            popup: None,
             hit_boxes: Vec::new(),
             dirty_style: true,
             dirty_layout: true,
             now: 0.0,
             last_hover: None,
             last_active: None,
+            event_handler: None,
             root_font_size: 16.0,
         }
     }
@@ -115,6 +151,8 @@ impl Document {
         }
         self.states.clear();
         self.values.clear();
+        self.details_open.clear();
+        self.popup = None;
         // Initial form state from attributes.
         for el in self.dom.descendants(self.dom.document) {
             let mut st = ElementState::default();
@@ -138,14 +176,41 @@ impl Document {
                     self.values.insert(el, v.to_string());
                 }
             }
+            // Selects: default to the first option's label.
+            if self.dom.node(el).tag() == "select" {
+                let first: Option<String> = self
+                    .dom
+                    .element_children(el)
+                    .find(|c| self.dom.node(*c).tag() == "option")
+                    .map(|o| {
+                        self.dom
+                            .node(o)
+                            .element()
+                            .and_then(|e| e.attr("value"))
+                            .map(|s| s.to_string())
+                            .unwrap_or_else(|| self.dom.text_content(o).trim().to_string())
+                    });
+                if let Some(v) = first {
+                    self.values.insert(el, v);
+                }
+            }
         }
         self.timeline = AnimationTimeline::default();
         self.dirty_style = true;
         self.dirty_layout = true;
+        self.auto_load_images();
     }
 
     pub fn set_stylesheet(&mut self, origin: Origin, css: &str) {
         let sheet = parse_stylesheet(css, 1000);
+        // @import: synchronous resolution through the embedder asset loader.
+        let mut rules = sheet.rules;
+        if rules.iter().any(|r| matches!(r, crate::css::Rule::Import(_))) {
+            let mut resolved: Vec<crate::css::Rule> = Vec::new();
+            resolve_imports(rules, &self.asset_loader, &mut resolved, 0);
+            rules = resolved;
+        }
+        let sheet = Stylesheet { rules };
         self.sheets.retain(|s| s.origin != origin);
         self.sheets.push(Sheet { origin, sheet });
         self.collect_keyframes_and_fonts();
@@ -232,6 +297,61 @@ impl Document {
         }
     }
 
+    /// Load `img src` and `background-image: url()` images through the
+    /// embedder asset loader when not already registered.
+    fn auto_load_images(&mut self) {
+        if self.asset_loader.is_none() {
+            return;
+        }
+        let mut wanted: Vec<String> = Vec::new();
+        for el in self.dom.descendants(self.dom.document) {
+            if self.dom.node(el).tag() == "img" {
+                if let Some(src) = self
+                    .dom
+                    .node(el)
+                    .element()
+                    .and_then(|e| e.attr("src"))
+                {
+                    if !src.is_empty() && !self.images.contains_key(src) {
+                        wanted.push(src.to_string());
+                    }
+                }
+            }
+        }
+        // Also collect url() layers from current author sheets.
+        for s in &self.sheets {
+            crate::css::walk_rules(&s.sheet.rules, &mut |r| {
+                if let crate::css::Rule::Style(sr) = r {
+                    for d in &sr.decls {
+                        if matches!(
+                            d.prop,
+                            crate::css::PropertyId::Background
+                                | crate::css::PropertyId::BackgroundImage
+                        ) {
+                            if let Some(u) = crate::decl::extract_url(&d.raw) {
+                                if !u.is_empty() && !self.images.contains_key(&u) {
+                                    wanted.push(u);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        wanted.retain(|u| !self.images.contains_key(u));
+        wanted.sort();
+        wanted.dedup();
+        for url in wanted {
+            let bytes = self
+                .asset_loader
+                .as_ref()
+                .and_then(|l| l(&url));
+            if let Some(bytes) = bytes {
+                self.register_image(&url, &bytes);
+            }
+        }
+    }
+
     // -- the restyle chokepoint --------------------------------------------
 
     fn media_env(&self) -> MediaEnv {
@@ -240,6 +360,7 @@ impl Document {
             height: self.viewport.1,
             dark: self.dark,
             reduced_motion: self.reduced_motion,
+            dpr: self.dpr,
         }
     }
 
@@ -257,6 +378,7 @@ impl Document {
             viewport_h: self.viewport.1,
             dark: self.dark,
             reduced_motion: self.reduced_motion,
+            dpr: self.dpr,
         };
         let out = compute_styles(&input);
         self.root_font_size = out.root_font_size;
@@ -287,11 +409,44 @@ impl Document {
                 self.now,
                 self.reduced_motion,
             );
+            // animation-play-state transitions: freeze/resume running anims.
+            self.sync_play_state(node, &new_style);
         }
 
         self.pseudo_styles = out.pseudos;
         self.dirty_layout = true;
         self.dirty_style = false;
+    }
+
+    /// Freeze running animations when `animation-play-state` becomes paused
+    /// and resume (preserving elapsed time) when it becomes running again.
+    fn sync_play_state(&mut self, node: NodeId, style: &ComputedStyle) {
+        let specs: HashMap<&str, &crate::decl::AnimationSpec> = style
+            .animations
+            .iter()
+            .map(|s| (s.name.as_str(), s))
+            .collect();
+        let now = self.now;
+        for (n, a) in self.timeline.anims.iter_mut() {
+            if *n != node {
+                continue;
+            }
+            let Some(spec) = specs.get(a.spec.name.as_str()) else {
+                continue;
+            };
+            match (spec.play_state, a.paused_at) {
+                (crate::decl::AnimPlayState::Paused, None) => {
+                    a.paused_at = Some(now);
+                }
+                (crate::decl::AnimPlayState::Running, Some(paused_at)) => {
+                    // Resume: shift start_time so elapsed time is preserved.
+                    a.start_time += now - paused_at;
+                    a.paused_at = None;
+                }
+                _ => {}
+            }
+            a.spec.play_state = spec.play_state;
+        }
     }
 
     /// Effective styles for layout/paint: cascade result + animation overrides.
@@ -300,7 +455,10 @@ impl Document {
         for (node, a) in &self.timeline.anims {
             if let Some(style) = out.get_mut(node) {
                 for prop in animated_props(a) {
-                    if let Some(v) = self.timeline.anim_value(a, &prop, self.now) {
+                    if let Some(v) =
+                        self.timeline
+                            .anim_value(a, &prop, self.now, Some(self.styles.get(node).unwrap_or(style)))
+                    {
                         crate::anim::apply_prop(style, &prop, &v);
                     }
                 }
@@ -325,13 +483,15 @@ impl Document {
         }
         let animating = self.timeline.tick(now);
         if animating {
-            self.dirty_layout = true;
+            // Compositor split: transform/translate/rotate/scale/opacity
+            // animations are applied at paint time (effective_styles) and do
+            // NOT require relayout; everything else animates on the main
+            // thread with per-frame layout.
+            if !self.timeline.compositor_only() {
+                self.dirty_layout = true;
+            }
         }
-        if self.dirty_layout {
-            true
-        } else {
-            false
-        }
+        self.dirty_layout || animating
     }
 
     pub fn is_animating(&self) -> bool {
@@ -354,6 +514,7 @@ impl Document {
             viewport_h: self.viewport.1,
             dpr_scale: self.dpr,
             image_sizes: &image_sizes,
+            details_open: &self.details_open,
         };
         let mut result = layout::layout_document(&mut cx);
         // ::before/::after pseudo paragraphs.
@@ -394,6 +555,121 @@ impl Document {
                 clamp: 0,
             });
         }
+        // List markers: bullets / decimal numbers for <li> items.
+        let dpr = self.dpr;
+        let mut li_items: Vec<(NodeId, usize)> = Vec::new();
+        for el in self.dom.descendants(self.dom.document) {
+            if self.dom.node(el).tag() == "li" {
+                let parent = self.dom.parent(el);
+                let ptag = parent.map(|p| self.dom.node(p).tag()).unwrap_or("");
+                if ptag == "ul" || ptag == "ol" {
+                    let idx = self
+                        .dom
+                        .element_children(parent.unwrap())
+                        .filter(|c| self.dom.node(*c).tag() == "li")
+                        .position(|c| c == el)
+                        .unwrap_or(0);
+                    li_items.push((el, idx));
+                }
+            }
+        }
+        for (li, idx) in li_items {
+            let ls = self
+                .styles
+                .get(&self.dom.parent(li).unwrap_or(li))
+                .map(|s| s.list_style)
+                .unwrap_or(crate::values::ListStyle::Disc);
+            if ls == crate::values::ListStyle::None {
+                continue;
+            }
+            let Some(geom) = result.geometry.get(&li).copied() else {
+                continue;
+            };
+            let style = self.styles.get(&li).cloned().unwrap_or_default();
+            let marker = match ls {
+                crate::values::ListStyle::Decimal => format!("{}.", idx + 1),
+                crate::values::ListStyle::Circle => "◦".to_string(),
+                crate::values::ListStyle::Square => "▪".to_string(),
+                _ => "•".to_string(),
+            };
+            let mlayout = self
+                .text
+                .build_layout(&marker, &style, dpr, None);
+            let mw = mlayout.width() / dpr;
+            let pos = (
+                (geom.x - mw - style.font_size * 0.35).max(0.0),
+                geom.y
+                    + style.padding[0].resolve(geom.w)
+                    + ((style.line_height_px() - style.font_size * 1.2) / 2.0).max(0.0),
+            );
+            result.paragraphs.push(ParagraphPaint {
+                owner: li,
+                layout: mlayout,
+                pos,
+                clamp: 0,
+            });
+        }
+        // Form-control text layouts: values (or placeholders) for text-like
+        // inputs/textarea and select labels. Built with the real font context.
+        let geo: Vec<(NodeId, (f32, f32, f32, f32))> = result
+            .geometry
+            .iter()
+            .map(|(n, g)| (*n, (g.x, g.y, g.w, g.h)))
+            .collect();
+        for (node, (_x, _y, w, _h)) in geo {
+            let tag = self.dom.node(node).tag();
+            if tag != "input" && tag != "textarea" && tag != "select" {
+                continue;
+            }
+            let ty = self
+                .dom
+                .node(node)
+                .element()
+                .and_then(|e| e.attr("type"))
+                .unwrap_or(if tag == "input" { "text" } else { "" })
+                .to_ascii_lowercase();
+            let is_text_like = tag == "textarea"
+                || tag == "select"
+                || matches!(
+                    ty.as_str(),
+                    "" | "text" | "password" | "email" | "search" | "tel" | "url" | "number"
+                );
+            if !is_text_like {
+                continue;
+            }
+            let Some(style) = self.styles.get(&node).cloned() else {
+                continue;
+            };
+            let value = self.values.get(&node).cloned().unwrap_or_default();
+            let content_w = (w - style.padding[3].resolve(w) - style.padding[1].resolve(w))
+                .max(8.0);
+            let layout = if value.is_empty() && tag == "input" {
+                let ph = self
+                    .dom
+                    .node(node)
+                    .element()
+                    .and_then(|e| e.attr("placeholder"))
+                    .unwrap_or("");
+                if ph.is_empty() {
+                    continue;
+                }
+                let ph_style = self
+                    .pseudo_styles
+                    .get(&(node, Pseudo::Placeholder))
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let mut s = style.clone();
+                        s.color = peniko::Color::from_rgba8(0x9c, 0xa3, 0xaf, 0xff);
+                        s
+                    });
+                self.text
+                    .build_layout(ph, &ph_style, self.dpr, Some(content_w))
+            } else {
+                self.text
+                    .build_layout(&value, &style, self.dpr, Some(content_w))
+            };
+            result.control_text.insert(node, layout);
+        }
         self.layout = Some(result);
         self.dirty_layout = false;
     }
@@ -402,6 +678,11 @@ impl Document {
     pub fn render(&mut self, scene: &mut vello::Scene) {
         self.ensure_layout();
         let styles_map = self.effective_styles();
+        let focus = self
+            .states
+            .iter()
+            .find(|(_, s)| s.focus)
+            .map(|(n, _)| *n);
         let layout = self.layout.as_ref().unwrap();
         let cx = PaintCx {
             dom: &self.dom,
@@ -412,9 +693,30 @@ impl Document {
             scroll_offsets: &self.scroll_offsets,
             viewport: self.viewport,
             dpr_scale: self.dpr,
+            values: &self.values,
+            states: &self.states,
+            focus,
+            now: self.now,
         };
         let mut hit = Vec::new();
         paint(&cx, scene, &mut hit);
+        // Select popup overlay paints above everything.
+        if let Some(popup) = &self.popup {
+            let selected = self
+                .dom
+                .element_children(popup.select)
+                .find(|c| {
+                    let label = self
+                        .dom
+                        .node(*c)
+                        .element()
+                        .and_then(|e| e.attr("value"))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| self.dom.text_content(*c).trim().to_string());
+                    self.values.get(&popup.select) == Some(&label)
+                });
+            paint_popup(&cx, scene, popup, selected, &mut hit);
+        }
         self.hit_boxes = hit;
     }
 
@@ -502,10 +804,56 @@ impl Document {
         for st in self.states.values_mut() {
             st.active = false;
         }
-        if let Some(t) = self.hit_test(x, y) {
+        let hit = self.hit_test(x, y);
+
+        // Open select popup: an option click selects it; a click elsewhere closes.
+        if let Some(popup) = self.popup.take() {
+            if let Some(t) = hit {
+                if popup.options.iter().any(|(n, _, _)| *n == t) {
+                    let label = self
+                        .dom
+                        .node(t)
+                        .element()
+                        .and_then(|e| e.attr("value"))
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| self.dom.text_content(t).trim().to_string());
+                    self.values.insert(popup.select, label.clone());
+                    self.dirty_style = true;
+                    let value = self.values.get(&popup.select).cloned();
+                    self.dispatch_event(
+                        EventKind::Change { value: value.unwrap_or_default() },
+                        popup.select,
+                    );
+                    return events;
+                }
+            }
+            self.dirty_style = true;
+            return events;
+        }
+
+        if let Some(t) = hit {
             // Click: focus + toggle controls.
             self.set_focus(t);
             let tag = self.dom.node(t).tag().to_string();
+            // <summary> toggles its <details>.
+            if tag == "summary" {
+                if let Some(details) = self
+                    .dom
+                    .ancestors(t)
+                    .find(|a| self.dom.node(*a).tag() == "details")
+                {
+                    if !self.details_open.remove(&details) {
+                        self.details_open.insert(details);
+                    }
+                    self.dirty_layout = true;
+                    self.dirty_style = true;
+                }
+            }
+            // <select> opens the option popup.
+            if tag == "select" {
+                self.open_select_popup(t);
+                return events;
+            }
             let clickable_tag = matches!(
                 tag.as_str(),
                 "button" | "a" | "input" | "summary" | "label" | "option"
@@ -541,6 +889,7 @@ impl Document {
                     }
                 }
                 let e = self.dom.node(t).element();
+                let value = self.values.get(&t).cloned();
                 events.push(UiEvent::Click {
                     node: t,
                     tag: tag.clone(),
@@ -548,14 +897,228 @@ impl Document {
                     classes: e
                         .map(|el| el.class_list().map(|s| s.to_string()).collect())
                         .unwrap_or_default(),
-                    value: self.values.get(&t).cloned(),
+                    value: value.clone(),
                     x,
                     y,
                 });
+                self.dispatch_event(EventKind::Click { x, y, value }, t);
             }
         }
         self.dirty_style = true;
         events
+    }
+
+    fn open_select_popup(&mut self, select: NodeId) {
+        let Some(geom) = self
+            .layout
+            .as_ref()
+            .and_then(|l| l.geometry.get(&select))
+            .copied()
+        else {
+            return;
+        };
+        let options: Vec<(NodeId, String, crate::text::TextLayout)> = {
+            let select_style = self.styles.get(&select).cloned().unwrap_or_default();
+            let mut out = Vec::new();
+            for o in self
+                .dom
+                .element_children(select)
+                .filter(|c| self.dom.node(*c).tag() == "option")
+            {
+                let label = self
+                    .dom
+                    .node(o)
+                    .element()
+                    .and_then(|e| e.attr("value"))
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| self.dom.text_content(o).trim().to_string());
+                let layout = self
+                    .text
+                    .build_layout(&label, &select_style, self.dpr, Some((geom.w - 24.0).max(40.0)));
+                out.push((o, label, layout));
+            }
+            out
+        };
+        if options.is_empty() {
+            return;
+        }
+        let row_h = 28.0;
+        let height = (options.len() as f64 * row_h).min(self.viewport.1 as f64 * 0.6);
+        let width = (geom.w as f64).max(120.0);
+        let x = (geom.x as f64).clamp(0.0, ((self.viewport.0 as f64) - width).max(0.0));
+        let y = ((geom.y + geom.h) as f64)
+            .min(((self.viewport.1 as f64) - height).max(0.0));
+        self.popup = Some(PopupState {
+            select,
+            options,
+            box_rect: kurbo::Rect::new(x, y, x + width, y + height),
+        });
+        self.dirty_layout = true;
+    }
+
+    /// Dispatch `kind` through capture → target → bubble phases.
+    fn dispatch_event(&mut self, kind: EventKind, target: NodeId) {
+        if self.event_handler.is_none() {
+            return;
+        }
+        // Path: root element down to target.
+        let mut path: Vec<NodeId> = vec![target];
+        for a in self.dom.ancestors(target) {
+            if a != self.dom.document {
+                path.push(a);
+            }
+        }
+        path.reverse(); // root ... target
+        let mut event = Event {
+            kind,
+            target,
+            current_target: target,
+            phase: EventPhase::Target,
+            stop: false,
+        };
+        let handler = self.event_handler.as_mut().unwrap();
+        // Capture: root → before target.
+        event.phase = EventPhase::Capture;
+        for &n in &path[..path.len().saturating_sub(1)] {
+            event.current_target = n;
+            handler(&mut event);
+            if event.stop {
+                return;
+            }
+        }
+        // Target.
+        event.phase = EventPhase::Target;
+        event.current_target = target;
+        handler(&mut event);
+        if event.stop {
+            return;
+        }
+        // Bubble: target → root.
+        event.phase = EventPhase::Bubble;
+        for &n in path[..path.len().saturating_sub(1)].iter().rev() {
+            event.current_target = n;
+            handler(&mut event);
+            if event.stop {
+                return;
+            }
+        }
+    }
+
+    /// Register an embedder event handler receiving capture/bubble dispatch.
+    pub fn set_event_handler(&mut self, handler: impl FnMut(&mut Event) + 'static) {
+        self.event_handler = Some(Box::new(handler));
+    }
+
+    // -- DOM mutation API ---------------------------------------------------
+
+    /// Set an attribute and refresh derived state (`checked`, `disabled`,
+    /// `placeholder`). Marks style/layout dirty.
+    pub fn set_attribute(&mut self, node: NodeId, name: &str, value: &str) {
+        let name = name.to_ascii_lowercase();
+        if let Some(el) = self.dom.node_mut(node).element_mut() {
+            if let Some(a) = el.attrs.iter_mut().find(|(k, _)| *k == name) {
+                a.1 = value.to_string();
+            } else {
+                el.attrs.push((name.clone(), value.to_string()));
+            }
+        } else {
+            return;
+        }
+        match name.as_str() {
+            "checked" => {
+                let st = self.states.entry(node).or_default();
+                st.checked = true;
+            }
+            "disabled" => {
+                let st = self.states.entry(node).or_default();
+                st.disabled = true;
+            }
+            "value" => {
+                self.values.insert(node, value.to_string());
+            }
+            _ => {}
+        }
+        self.dirty_style = true;
+        self.dirty_layout = true;
+    }
+
+    /// Remove an attribute.
+    pub fn remove_attribute(&mut self, node: NodeId, name: &str) {
+        let name = name.to_ascii_lowercase();
+        if let Some(el) = self.dom.node_mut(node).element_mut() {
+            el.attrs.retain(|(k, _)| *k != name);
+        }
+        match name.as_str() {
+            "checked" => {
+                if let Some(st) = self.states.get_mut(&node) {
+                    st.checked = false;
+                }
+            }
+            "disabled" => {
+                if let Some(st) = self.states.get_mut(&node) {
+                    st.disabled = false;
+                }
+            }
+            "value" => {
+                self.values.remove(&node);
+            }
+            _ => {}
+        }
+        self.dirty_style = true;
+        self.dirty_layout = true;
+    }
+
+    fn class_list_of(&self, node: NodeId) -> Vec<String> {
+        self.dom
+            .node(node)
+            .element()
+            .and_then(|e| e.attr("class"))
+            .map(|s| s.split_ascii_whitespace().map(String::from).collect())
+            .unwrap_or_default()
+    }
+
+    /// Add one class to the element's class list.
+    pub fn add_class(&mut self, node: NodeId, class: &str) {
+        let mut list = self.class_list_of(node);
+        if list.iter().any(|c| c == class) {
+            return;
+        }
+        list.push(class.to_string());
+        self.set_attribute(node, "class", &list.join(" "));
+    }
+
+    /// Remove one class from the element's class list.
+    pub fn remove_class(&mut self, node: NodeId, class: &str) {
+        let list: Vec<String> = self
+            .class_list_of(node)
+            .into_iter()
+            .filter(|c| c != class)
+            .collect();
+        self.set_attribute(node, "class", &list.join(" "));
+    }
+
+    /// Toggle a class; returns the new state.
+    pub fn toggle_class(&mut self, node: NodeId, class: &str) -> bool {
+        let has = self.class_list_of(node).iter().any(|c| c == class);
+        if has {
+            self.remove_class(node, class);
+        } else {
+            self.add_class(node, class);
+        }
+        !has
+    }
+
+    /// Replace the element's child text content.
+    pub fn set_text_content(&mut self, node: NodeId, text: &str) {
+        // Detach existing children, then append a single text node.
+        let kids: Vec<NodeId> = self.dom.children(node).collect();
+        for k in kids {
+            self.dom.remove_from_parent(k);
+        }
+        let t = self.dom.alloc(crate::dom::NodeData::Text(text.to_string()));
+        self.dom.append_child(node, t);
+        self.dirty_style = true;
+        self.dirty_layout = true;
     }
 
     pub fn set_focus(&mut self, node: NodeId) {
@@ -650,6 +1213,8 @@ impl Document {
         let entry = self.values.entry(f).or_default();
         entry.push(ch);
         self.dirty_style = true;
+        let value = entry.clone();
+        self.dispatch_event(EventKind::Input { value }, f);
         true
     }
 
@@ -665,6 +1230,8 @@ impl Document {
             v.pop();
         }
         self.dirty_style = true;
+        let value = self.values.get(&f).cloned().unwrap_or_default();
+        self.dispatch_event(EventKind::Input { value }, f);
         true
     }
 
@@ -678,6 +1245,22 @@ impl Document {
             .as_ref()
             .and_then(|l| l.geometry.get(&node))
             .map(|g| (g.x, g.y, g.w, g.h))
+    }
+
+    /// The CSS cursor of the hovered element chain (for the SDL backend).
+    pub fn hover_cursor(&self) -> crate::style::Cursor {
+        let hovered: Vec<NodeId> = self
+            .states
+            .iter()
+            .filter(|(_, s)| s.hover)
+            .map(|(n, _)| *n)
+            .collect();
+        for n in hovered {
+            if let Some(style) = self.styles.get(&n) {
+                return style.cursor;
+            }
+        }
+        crate::style::Cursor::Default
     }
 
     /// Number of laid-out text paragraphs (debugging).
@@ -729,6 +1312,31 @@ impl Document {
 impl Default for Document {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Resolve `@import` rules synchronously through the embedder asset loader
+/// (depth-limited, cycle-safe).
+fn resolve_imports(
+    rules: Vec<crate::css::Rule>,
+    loader: &Option<Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>>,
+    out: &mut Vec<crate::css::Rule>,
+    depth: u32,
+) {
+    for r in rules {
+        match r {
+            crate::css::Rule::Import(url) if depth < 5 => {
+                if let Some(load) = loader {
+                    if let Some(bytes) = load(&url) {
+                        let text = String::from_utf8_lossy(&bytes).to_string();
+                        let imported = parse_stylesheet(&text, 0);
+                        resolve_imports(imported.rules, loader, out, depth + 1);
+                    }
+                }
+                // Unresolvable import: dropped per spec (embedder-provided only).
+            }
+            other => out.push(other),
+        }
     }
 }
 

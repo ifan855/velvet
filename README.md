@@ -51,6 +51,43 @@ cargo run -p velvet --bin velvet-demo cards
 cargo run -p velvet --bin velvet-demo controls
 ```
 
+## Android (zero Java, zero Gradle)
+
+The Android backend (`velvet-backend-android`) runs the engine inside the
+platform's plain **`NativeActivity`** — there is no Java source, no Gradle, and
+no wrapper project anywhere in the repo. The APK is assembled directly with
+`aapt2` + `zipalign` + `apksigner` (`scripts/package-apk.sh`), so the entire
+"Android project" is one manifest file and one shell script.
+
+```bash
+cargo ndk -t arm64-v8a build --release -p velvet-backend-android --lib
+./scripts/package-apk.sh          # → target/apk/velvet-demo-arm64.apk
+adb install target/apk/velvet-demo-arm64.apk
+```
+
+CI publishes both `velvet-android-arm64` (the SDL3 `.so` for embedders) and
+`velvet-demo-apk` (an installable, testable GUI APK) on every push.
+Touch input maps to pointer events with mobile-style tap-hover emulation; demo
+content and fonts load from APK assets via the NDK AssetManager.
+
+## What's implemented (v0.2)
+
+Beyond the v0.1 walking skeleton: `border`/`background`/`outline` shorthands,
+inline `style=""`, cascade layers (`@layer`), `@import` via the embedder
+loader, `calc()/min()/max()/clamp()`, modern + prefix media-query syntax with
+AND semantics, per-keyframe easing, `animation-play-state` freezing,
+missing-keyframe synthesis, per-run inline text styling (color/weight/size/
+underline/strike/vertical-align), `white-space` (all values), `text-align:
+justify`, `text-overflow: ellipsis`, `display: contents`, `sticky`/`fixed`,
+block margin collapsing, list markers, grid line placement + auto tracks,
+`align-self`/`order`, background-image layers with size/position/repeat,
+inset shadows, text shadows, overline/line-through/thickness, outline painting,
+`clip-path`, engine-drawn form controls (checkbox, radio, range, progress,
+select with popup, text input with caret/placeholder), `details`/`summary`,
+`[hidden]`, a capture/bubble event system, a DOM mutation API
+(`set_attribute`/`add_class`/`set_text_content`/…), auto asset loading for
+images, and compositor-only animation of transform/opacity without relayout.
+
 ## Scope
 
 The full HTML/CSS scope, tier list and explicit non-goals live in
@@ -82,11 +119,12 @@ vendored source). Android: `cargo ndk -t arm64-v8a build -p velvet-backend-sdl3
 
 ## Status
 
-v0.1 walking skeleton: the whole pipeline is real and running — parse, cascade,
-flex/grid layout, GPU paint, animations, SDL3 window, headless golden tests,
-Linux + Android CI. Known gaps vs. the scope table are tracked in code comments
-and issues; the next milestones are the compositor layer system (scroll
-optimizations, backdrop-filter passes), stylo cascade integration, and the
-inline-block/float work.
+v0.2: the pipeline is real and running — parse, cascade (incl. layers + inline
+style), flex/grid/block layout (with margin collapsing), GPU paint, animations,
+SDL3 window backend, NativeActivity Android backend with a no-Gradle APK,
+headless golden tests, Linux + Android CI. Known gaps vs. the scope table are
+tracked in code comments and issues; the next milestones are the compositor
+layer system (scroll optimizations, real backdrop-filter passes), stylo cascade
+integration, and the inline-block/float work.
 
 MIT licensed.

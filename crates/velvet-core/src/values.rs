@@ -1,6 +1,6 @@
 //! CSS value types shared by parsing, cascade, animation and paint.
 
-use peniko::color::{AlphaColor, ColorSpaceTag, DynamicColor, Srgb};
+use peniko::color::{AlphaColor, ColorSpaceTag, Srgb};
 
 pub type Color = AlphaColor<Srgb>;
 
@@ -83,10 +83,142 @@ pub enum BackgroundImage {
     Gradient(GradientDesc),
 }
 
+/// `background-size` for one layer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BgSize {
+    /// auto auto
+    Auto,
+    Contain,
+    Cover,
+    /// explicit (width, height); each component may be auto
+    Explicit(BgDim, BgDim),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BgDim {
+    Auto,
+    LenPct(LenPct),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BgRepeat {
+    Repeat,
+    RepeatX,
+    RepeatY,
+    NoRepeat,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackgroundLayer {
     pub color: Option<Color>,
     pub image: Option<BackgroundImage>,
+    pub size: BgSize,
+    /// (x, y) position percentages/lengths
+    pub position: [LenPct; 2],
+    pub repeat: BgRepeat,
+}
+
+impl BackgroundLayer {
+    pub fn color_only(color: Option<Color>) -> Self {
+        BackgroundLayer {
+            color,
+            image: None,
+            size: BgSize::Auto,
+            position: [LenPct::Pct(0.0), LenPct::Pct(0.0)],
+            repeat: BgRepeat::Repeat,
+        }
+    }
+}
+
+/// `border-style` per CSS borders & backgrounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BorderStyleKind {
+    None,
+    Hidden,
+    Solid,
+    Double,
+    Dotted,
+    Dashed,
+    Groove,
+    Ridge,
+    Inset,
+    Outset,
+}
+
+impl BorderStyleKind {
+    /// Whether the style paints at all (none/hidden remove the border).
+    pub fn paints(self) -> bool {
+        !matches!(self, BorderStyleKind::None | BorderStyleKind::Hidden)
+    }
+}
+
+/// CSS `vertical-align` for inline runs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum VAlign {
+    Baseline,
+    Sub,
+    Super,
+    Top,
+    Bottom,
+    Middle,
+    TextTop,
+    TextBottom,
+    /// Length/percentage shift in px (percentage resolved against line-height).
+    Shift(f32),
+}
+
+/// Resolved `list-style-type` subset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListStyle {
+    None,
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+}
+
+/// CSS calc() expression, kept symbolic so %-bases resolve at use time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalcExpr {
+    /// Resolved length (all relative units already applied at parse).
+    Px(f32),
+    /// Percentage of the property's basis.
+    Pct(f32),
+    Add(Box<CalcExpr>, Box<CalcExpr>),
+    Sub(Box<CalcExpr>, Box<CalcExpr>),
+    Mul(Box<CalcExpr>, f32),
+    Div(Box<CalcExpr>, f32),
+    Min(Box<CalcExpr>, Box<CalcExpr>),
+    Max(Box<CalcExpr>, Box<CalcExpr>),
+}
+
+impl CalcExpr {
+    /// Evaluate against a % basis in px.
+    pub fn eval(&self, basis: f32) -> f32 {
+        match self {
+            CalcExpr::Px(v) => *v,
+            CalcExpr::Pct(p) => p * basis,
+            CalcExpr::Add(a, b) => a.eval(basis) + b.eval(basis),
+            CalcExpr::Sub(a, b) => a.eval(basis) - b.eval(basis),
+            CalcExpr::Mul(a, s) => a.eval(basis) * s,
+            CalcExpr::Div(a, s) => {
+                if s.abs() < f32::EPSILON {
+                    0.0
+                } else {
+                    a.eval(basis) / s
+                }
+            }
+            CalcExpr::Min(a, b) => a.eval(basis).min(b.eval(basis)),
+            CalcExpr::Max(a, b) => a.eval(basis).max(b.eval(basis)),
+        }
+    }
+    /// If the expression is a pure percentage, return it.
+    pub fn as_pct(&self) -> Option<f32> {
+        match self {
+            CalcExpr::Pct(p) => Some(*p),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

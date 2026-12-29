@@ -3,8 +3,7 @@
 //! engine diffs old vs new to drive transitions (spec before/after-change rules).
 
 use crate::css::{
-    MediaConstraint, MediaFeatureKind, MediaQuery, MediaValue, Origin, PropertyId, Pseudo, Rule,
-    Stylesheet,
+    MediaConstraint, MediaFeatureKind, MediaValue, Origin, PropertyId, Pseudo, Rule, Stylesheet,
 };
 use crate::decl::{parse_declaration, substitute_vars, AnimationSpec, ParsedValue, ValueEnv};
 use crate::dom::{Dom, NodeId};
@@ -12,7 +11,6 @@ use crate::values::*;
 use selectors::context::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
 };
-use selectors::matching::matches_selector;
 use selectors::parser::SelectorList;
 use selectors::Element as SelElement;
 use std::collections::HashMap;
@@ -169,6 +167,7 @@ pub struct ComputedStyle {
     pub padding: [LenPct; 4],
     pub border_width: [f32; 4],
     pub border_color: [Color; 4],
+    pub border_style: [BorderStyleKind; 4],
     pub radius: [LenPct; 4],
     pub width: Length,
     pub height: Length,
@@ -187,6 +186,10 @@ pub struct ComputedStyle {
     pub filters: Vec<FilterFn>,
     pub backdrop_filters: Vec<FilterFn>,
     pub clip_path: Option<ClipPath>,
+    // outline
+    pub outline_width: f32,
+    pub outline_color: Option<Color>,
+    pub outline_offset: f32,
     // text
     pub color: Color,
     pub font_family: Vec<String>,
@@ -205,7 +208,12 @@ pub struct ComputedStyle {
     pub text_overflow_ellipsis: bool,
     pub line_clamp: u32,
     pub underline: bool,
+    pub overline: bool,
+    pub line_through: bool,
     pub underline_color: Color,
+    pub decoration_thickness: Option<f32>,
+    pub vertical_align: VAlign,
+    pub direction_rtl: bool,
     pub text_shadows: Vec<Shadow>,
     // flex
     pub flex_direction: FlexDirection,
@@ -222,9 +230,11 @@ pub struct ComputedStyle {
     // grid
     pub grid_template_columns: Option<crate::decl::GridTemplate>,
     pub grid_template_rows: Option<crate::decl::GridTemplate>,
+    pub grid_auto_columns: Option<crate::decl::GridTemplate>,
+    pub grid_auto_rows: Option<crate::decl::GridTemplate>,
     pub grid_auto_flow_row: bool,
-    pub grid_col: crate::decl::GridLine,
-    pub grid_row: crate::decl::GridLine,
+    pub grid_col: crate::decl::GridPlacement,
+    pub grid_row: crate::decl::GridPlacement,
     // misc
     pub object_fit: ObjectFit,
     pub visibility_hidden: bool,
@@ -236,6 +246,10 @@ pub struct ComputedStyle {
     pub box_sizing_border: bool,
     pub appearance_none: bool,
     pub accent_color: Option<Color>,
+    pub caret_color: Option<Color>,
+    pub list_style: ListStyle,
+    /// `will-change` includes compositor-only properties (transform/opacity/…).
+    pub will_change_compositor: bool,
     /// Flex/grid `order`.
     pub order: i32,
     /// Custom properties (var() sources), inherited down the tree.
@@ -289,6 +303,7 @@ impl Default for ComputedStyle {
             padding: [LenPct::Px(0.0); 4],
             border_width: [0.0; 4],
             border_color: [Color::from_rgba8(0, 0, 0, 255); 4],
+            border_style: [BorderStyleKind::Solid; 4],
             radius: [LenPct::Px(0.0); 4],
             width: Length::Auto,
             height: Length::Auto,
@@ -307,6 +322,9 @@ impl Default for ComputedStyle {
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
             clip_path: None,
+            outline_width: 0.0,
+            outline_color: None,
+            outline_offset: 0.0,
             color: Color::from_rgba8(0, 0, 0, 255),
             font_family: Vec::new(),
             font_size: 16.0,
@@ -324,7 +342,12 @@ impl Default for ComputedStyle {
             text_overflow_ellipsis: false,
             line_clamp: 0,
             underline: false,
+            overline: false,
+            line_through: false,
             underline_color: Color::from_rgba8(0, 0, 0, 255),
+            decoration_thickness: None,
+            vertical_align: VAlign::Baseline,
+            direction_rtl: false,
             text_shadows: Vec::new(),
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
@@ -339,9 +362,11 @@ impl Default for ComputedStyle {
             column_gap: Length::Px(0.0),
             grid_template_columns: None,
             grid_template_rows: None,
+            grid_auto_columns: None,
+            grid_auto_rows: None,
             grid_auto_flow_row: true,
-            grid_col: crate::decl::GridLine::Auto,
-            grid_row: crate::decl::GridLine::Auto,
+            grid_col: crate::decl::GridPlacement::default(),
+            grid_row: crate::decl::GridPlacement::default(),
             object_fit: ObjectFit::Fill,
             visibility_hidden: false,
             pointer_events_none: false,
@@ -352,6 +377,9 @@ impl Default for ComputedStyle {
             box_sizing_border: false,
             appearance_none: false,
             accent_color: None,
+            caret_color: None,
+            list_style: ListStyle::Disc,
+            will_change_compositor: false,
             order: 0,
             custom_properties: HashMap::new(),
         }
@@ -382,6 +410,8 @@ impl ComputedStyle {
         s.cursor = parent.cursor;
         s.custom_properties = parent.custom_properties.clone();
         s.accent_color = parent.accent_color;
+        s.direction_rtl = parent.direction_rtl;
+        s.list_style = parent.list_style;
         s
     }
 
@@ -440,6 +470,8 @@ pub struct MatchCandidate {
     pub specificities: Vec<u32>,
     pub decls: Vec<crate::css::Declaration>,
     pub origin: Origin,
+    /// Cascade-layer index within the origin (u32::MAX = unlayered).
+    pub layer: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -448,20 +480,27 @@ pub struct MediaEnv {
     pub height: f32,
     pub dark: bool,
     pub reduced_motion: bool,
+    /// Device pixel ratio (for `resolution` media features).
+    pub dpr: f32,
 }
+
+/// Sentinel for unlayered rules.
+pub const UNLAYERED: u32 = u32::MAX;
 
 pub fn flatten_sheets(sheets: &[Sheet], env: &MediaEnv) -> Vec<MatchCandidate> {
     let mut out = Vec::new();
+    let mut layer_ids: HashMap<String, u32> = HashMap::new();
     for s in sheets {
-        let mut rules = Vec::new();
-        collect_rules(&s.sheet.rules, env, &mut rules);
-        for rule in rules {
+        let mut rules: Vec<(Rule, u32)> = Vec::new();
+        collect_rules(&s.sheet.rules, env, &mut rules, &mut layer_ids, &mut Vec::new());
+        for (rule, layer) in rules {
             if let Rule::Style(sr) = rule {
                 out.push(MatchCandidate {
                     selectors: sr.selectors.clone(),
                     specificities: sr.specificities.clone(),
                     decls: sr.decls.clone(),
                     origin: s.origin,
+                    layer,
                 });
             }
         }
@@ -469,27 +508,96 @@ pub fn flatten_sheets(sheets: &[Sheet], env: &MediaEnv) -> Vec<MatchCandidate> {
     out
 }
 
-fn collect_rules(rules: &[Rule], env: &MediaEnv, out: &mut Vec<Rule>) {
+/// Expand media/supports groups into a flat list of style rules with their
+/// cascade-layer id (UNLAYERED when not inside `@layer`).
+fn collect_rules(
+    rules: &[Rule],
+    env: &MediaEnv,
+    out: &mut Vec<(Rule, u32)>,
+    layer_ids: &mut HashMap<String, u32>,
+    layer_path: &mut Vec<String>,
+) {
     for r in rules {
         match r {
             Rule::Media(mr) => {
                 if media_matches(&mr.queries, env) {
-                    collect_rules(&mr.rules, env, out);
+                    collect_rules(&mr.rules, env, out, layer_ids, layer_path);
                 }
             }
-            Rule::Group(inner) => collect_rules(inner, env, out),
-            other => out.push(other.clone()),
+            Rule::Group(inner) => collect_rules(inner, env, out, layer_ids, layer_path),
+            Rule::LayerDecl(names) => {
+                for n in names {
+                    register_layer(n, layer_ids);
+                }
+            }
+            Rule::Layer { path, rules } => {
+                let idx = layer_path.len();
+                for p in path {
+                    register_layer(p, layer_ids);
+                    layer_path.push(p.clone());
+                }
+                let layer = layer_id_for(layer_path, layer_ids);
+                collect_layered(rules, env, out, layer_ids, layer_path, layer);
+                layer_path.truncate(idx);
+            }
+            Rule::Style(sr) => out.push((Rule::Style(sr.clone()), UNLAYERED)),
+            _ => {}
         }
     }
 }
 
-pub fn media_matches(queries: &[MediaQuery], env: &MediaEnv) -> bool {
+fn collect_layered(
+    rules: &[Rule],
+    env: &MediaEnv,
+    out: &mut Vec<(Rule, u32)>,
+    layer_ids: &mut HashMap<String, u32>,
+    layer_path: &mut Vec<String>,
+    layer: u32,
+) {
+    for r in rules {
+        match r {
+            Rule::Media(mr) => {
+                if media_matches(&mr.queries, env) {
+                    collect_layered(&mr.rules, env, out, layer_ids, layer_path, layer);
+                }
+            }
+            Rule::Group(inner) => {
+                collect_layered(inner, env, out, layer_ids, layer_path, layer)
+            }
+            Rule::Layer { path, rules } => {
+                let idx = layer_path.len();
+                for p in path {
+                    register_layer(p, layer_ids);
+                    layer_path.push(p.clone());
+                }
+                let sub = layer_id_for(layer_path, layer_ids);
+                collect_layered(rules, env, out, layer_ids, layer_path, sub);
+                layer_path.truncate(idx);
+            }
+            Rule::Style(sr) => out.push((Rule::Style(sr.clone()), layer)),
+            _ => {}
+        }
+    }
+}
+
+fn register_layer(name: &str, ids: &mut HashMap<String, u32>) -> u32 {
+    let next = ids.len() as u32;
+    *ids.entry(name.to_string()).or_insert(next)
+}
+
+fn layer_id_for(path: &[String], ids: &mut HashMap<String, u32>) -> u32 {
+    let name = path.last().cloned().unwrap_or_default();
+    register_layer(&name, ids)
+}
+
+pub fn media_matches(queries: &[crate::css::MediaQuery], env: &MediaEnv) -> bool {
     if queries.is_empty() {
         return true;
     }
     queries.iter().any(|q| {
-        let m = media_query_matches(q, env);
-        if q.not {
+        // A query matches if ALL of its features match (AND); `not` inverts.
+        let m = q.features.iter().all(|f| media_feature_matches(f, env));
+        if q.negated {
             !m
         } else {
             m
@@ -497,43 +605,81 @@ pub fn media_matches(queries: &[MediaQuery], env: &MediaEnv) -> bool {
     })
 }
 
-fn media_query_matches(q: &MediaQuery, env: &MediaEnv) -> bool {
-    let constraint = match q.constraint {
-        Some(ref c) => c,
-        None => return true, // presence-only: feature supported
+fn media_feature_matches(f: &crate::css::MediaFeature, env: &MediaEnv) -> bool {
+    let Some(constraint) = &f.constraint else {
+        return true; // presence-only: feature supported
     };
-    let value = match constraint {
-        MediaConstraint::Min(v) | MediaConstraint::Max(v) | MediaConstraint::Exact(v) => v,
-    };
-    match (q.feature, value) {
-        (MediaFeatureKind::Width, MediaValue::Length(Length::Px(px))) => match constraint {
-            MediaConstraint::Min(_) => env.width >= *px,
-            MediaConstraint::Max(_) => env.width <= *px,
-            MediaConstraint::Exact(_) => env.width == *px,
-        },
-        (MediaFeatureKind::Height, MediaValue::Length(Length::Px(px))) => match constraint {
-            MediaConstraint::Min(_) => env.height >= *px,
-            MediaConstraint::Max(_) => env.height <= *px,
-            MediaConstraint::Exact(_) => env.height == *px,
-        },
-        (MediaFeatureKind::ColorScheme, MediaValue::Keyword(k)) => match k.as_str() {
-            "dark" => env.dark,
-            "light" => !env.dark,
+    let ok = match (f.kind, constraint) {
+        (MediaFeatureKind::Width, MediaConstraint::Min(MediaValue::Length(Length::Px(px)))) => {
+            env.width >= *px
+        }
+        (MediaFeatureKind::Width, MediaConstraint::Max(MediaValue::Length(Length::Px(px)))) => {
+            env.width <= *px
+        }
+        (MediaFeatureKind::Width, MediaConstraint::Exact(MediaValue::Length(Length::Px(px)))) => {
+            (env.width - *px).abs() < 0.01
+        }
+        (
+            MediaFeatureKind::Width,
+            MediaConstraint::Between(MediaValue::Length(Length::Px(a)), MediaValue::Length(Length::Px(b))),
+        ) => env.width >= *a && env.width <= *b,
+        (MediaFeatureKind::Height, MediaConstraint::Min(MediaValue::Length(Length::Px(px)))) => {
+            env.height >= *px
+        }
+        (MediaFeatureKind::Height, MediaConstraint::Max(MediaValue::Length(Length::Px(px)))) => {
+            env.height <= *px
+        }
+        (MediaFeatureKind::Height, MediaConstraint::Exact(MediaValue::Length(Length::Px(px)))) => {
+            (env.height - *px).abs() < 0.01
+        }
+        (MediaFeatureKind::ColorScheme, MediaConstraint::Exact(MediaValue::Keyword(k))) => {
+            match k.as_str() {
+                "dark" => env.dark,
+                "light" => !env.dark,
+                _ => false,
+            }
+        }
+        (MediaFeatureKind::ReducedMotion, MediaConstraint::Exact(MediaValue::Keyword(k))) => {
+            match k.as_str() {
+                "reduce" => env.reduced_motion,
+                "no-preference" => !env.reduced_motion,
+                _ => false,
+            }
+        }
+        (MediaFeatureKind::Orientation, MediaConstraint::Exact(MediaValue::Keyword(k))) => {
+            match k.as_str() {
+                "portrait" => env.height >= env.width,
+                "landscape" => env.width > env.height,
+                _ => false,
+            }
+        }
+        (MediaFeatureKind::AspectRatio, c) => {
+            let ar = if env.height > 0.0 {
+                env.width / env.height
+            } else {
+                0.0
+            };
+            match c {
+                MediaConstraint::Min(MediaValue::Ratio(r)) => ar >= *r,
+                MediaConstraint::Max(MediaValue::Ratio(r)) => ar <= *r,
+                MediaConstraint::Exact(MediaValue::Ratio(r)) => (ar - *r).abs() < 0.001,
+                MediaConstraint::Between(MediaValue::Ratio(a), MediaValue::Ratio(b)) => {
+                    ar >= *a && ar <= *b
+                }
+                _ => false,
+            }
+        }
+        (MediaFeatureKind::Resolution, c) => match c {
+            MediaConstraint::Min(MediaValue::Resolution(r)) => env.dpr >= *r,
+            MediaConstraint::Max(MediaValue::Resolution(r)) => env.dpr <= *r,
+            MediaConstraint::Exact(MediaValue::Resolution(r)) => {
+                (env.dpr - *r).abs() < 0.01
+            }
             _ => false,
         },
-        (MediaFeatureKind::ReducedMotion, MediaValue::Keyword(k)) => match k.as_str() {
-            "reduce" => env.reduced_motion,
-            "no-preference" => !env.reduced_motion,
-            _ => false,
-        },
-        (MediaFeatureKind::Orientation, MediaValue::Keyword(k)) => match k.as_str() {
-            "portrait" => env.height >= env.width,
-            "landscape" => env.width > env.height,
-            _ => false,
-        },
-        (MediaFeatureKind::AspectRatio, MediaValue::Ratio(r)) => (env.width / env.height) >= *r,
         _ => false,
-    }
+    };
+    ok
 }
 
 // ---------------------------------------------------------------------------
@@ -792,6 +938,7 @@ pub struct CascadeInput<'a> {
     pub viewport_h: f32,
     pub dark: bool,
     pub reduced_motion: bool,
+    pub dpr: f32,
 }
 
 pub fn compute_styles(input: &CascadeInput) -> CascadeOutput {
@@ -803,6 +950,7 @@ pub fn compute_styles(input: &CascadeInput) -> CascadeOutput {
         height: input.viewport_h,
         dark: input.dark,
         reduced_motion: input.reduced_motion,
+        dpr: input.dpr,
     };
     let root_element = input
         .dom
@@ -838,6 +986,9 @@ struct MatchedDecl<'a> {
     origin: Origin,
     specificity: u32,
     decl: &'a crate::css::Declaration,
+    layer: u32,
+    /// Inline `style=""` declaration (beats author rules except author !important).
+    inline: bool,
 }
 
 /// SelectorVisitor that detects pseudo-element components.
@@ -905,6 +1056,8 @@ fn match_declarations<'a>(
                         origin: c.origin,
                         specificity: spec,
                         decl: d,
+                        layer: c.layer,
+                        inline: false,
                     });
                 }
             }
@@ -913,19 +1066,36 @@ fn match_declarations<'a>(
     out
 }
 
-/// Sort per css-cascade-4 (ascending): UA normal < embedder normal < author
-/// normal < author important < embedder important < UA important.
+/// Sort per css-cascade-4 (ascending), extended with cascade layers and inline
+/// style: UA normal < embedder normal < author layered < author unlayered <
+/// inline style < author important < embedder important < UA important.
+/// Within layered author normals, lower layer index sorts later (higher
+/// priority per spec's later-layer-wins for normal declarations).
 /// Animations/transitions are layered separately by the engine.
-fn cascade_sort_key<'a>(m: &MatchedDecl<'a>) -> (u8, u32, u32) {
-    let rank = match (m.origin, m.decl.important) {
-        (Origin::UserAgent, false) => 0,
-        (Origin::Embedder, false) => 1,
-        (Origin::Author, false) => 2,
-        (Origin::Author, true) => 3,
-        (Origin::Embedder, true) => 4,
-        (Origin::UserAgent, true) => 5,
+fn cascade_sort_key<'a>(m: &MatchedDecl<'a>) -> (u8, u32, u32, u32) {
+    let rank = match (m.origin, m.decl.important, m.inline) {
+        (Origin::UserAgent, false, _) => 0,
+        (Origin::Embedder, false, _) => 1,
+        (Origin::Author, false, false) => 2,
+        (Origin::Author, false, true) => 3,
+        (Origin::Author, true, _) => 5,
+        (Origin::Embedder, true, _) => 6,
+        (Origin::UserAgent, true, _) => 7,
     };
-    (rank, m.specificity, m.decl.order)
+    // Layer ordering: within normal author rules, unlayered (UNLAYERED) must
+    // sort after all layered rules — u32::MAX naturally does. For important
+    // author rules layers reverse: layered beats unlayered, so map unlayered
+    // to 0 and layered to layer+1.
+    let layer_key = if m.decl.important {
+        if m.layer == UNLAYERED {
+            0
+        } else {
+            m.layer + 1
+        }
+    } else {
+        m.layer
+    };
+    (rank, layer_key, m.specificity, m.decl.order)
 }
 
 fn cascade_element(
@@ -941,9 +1111,29 @@ fn cascade_element(
     let state = input.states.get(&node).copied().unwrap_or_default();
     let style = &mut ComputedStyle::child_from_parent(parent_style);
 
+    // Inline `style=""` attribute: parsed as author declarations, top priority.
+    let inline_decls: Vec<crate::css::Declaration> = input
+        .dom
+        .node(node)
+        .element()
+        .and_then(|el| el.attr("style"))
+        .filter(|s| !s.trim().is_empty())
+        .map(crate::css::parse_inline_style)
+        .unwrap_or_default();
+
     let candidates = &input.candidates;
     let mut matched = match_declarations(input, node, &state, None, candidates);
+    for d in &inline_decls {
+        matched.push(MatchedDecl {
+            origin: Origin::Author,
+            specificity: u32::MAX,
+            decl: d,
+            layer: UNLAYERED,
+            inline: true,
+        });
+    }
     matched.sort_by_key(cascade_sort_key);
+    eprintln!("CASCADE node={} matched={} first={}", node, matched.len(), matched.first().map(|m| m.decl.prop.name().to_string()+":"+m.decl.raw.as_ref()).unwrap_or_default());
 
     // Custom properties first (substitution for the rest of this element).
     for m in &matched {
@@ -1026,6 +1216,9 @@ fn apply_declaration(
         viewport_w: input.viewport_w,
         viewport_h: input.viewport_h,
         current_color: Some(style.color),
+        // Approximation: bare % in calc() for box sizes resolves against the
+        // viewport width (the containing block width is unknown pre-layout).
+        pct_basis: input.viewport_w,
     };
     let resolved = match substitute_vars(&d.raw, &|n| style.custom_properties.get(n).cloned()) {
         Some(r) => r,
@@ -1131,10 +1324,7 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
             if let Some(top) = style.background.last_mut() {
                 top.color = Some(c);
             } else {
-                style.background.push(BackgroundLayer {
-                    color: Some(c),
-                    image: None,
-                });
+                style.background.push(BackgroundLayer::color_only(Some(c)));
             }
         }
         (PropertyId::BackgroundImage, PV::BgLayers(layers)) => {
@@ -1144,13 +1334,103 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
             style.background = layers;
         }
         (PropertyId::Background, PV::Color(c)) => {
-            style.background = vec![BackgroundLayer {
-                color: Some(c),
-                image: None,
-            }];
+            style.background = vec![BackgroundLayer::color_only(Some(c))];
         }
         (PropertyId::Background, PV::Keyword(k)) if k == "none" => {
             style.background = Vec::new();
+        }
+        (PropertyId::BackgroundSize, PV::BgSizes(sizes)) => {
+            for (i, sz) in sizes.into_iter().enumerate() {
+                match style.background.get_mut(i) {
+                    Some(layer) => layer.size = sz,
+                    None => style.background.push(BackgroundLayer {
+                        image: None,
+                        color: None,
+                        size: sz,
+                        ..BackgroundLayer::color_only(None)
+                    }),
+                }
+            }
+        }
+        (PropertyId::BackgroundPosition, PV::BgPositions(positions)) => {
+            for (i, pos) in positions.into_iter().enumerate() {
+                match style.background.get_mut(i) {
+                    Some(layer) => layer.position = pos,
+                    None => style.background.push(BackgroundLayer {
+                        image: None,
+                        color: None,
+                        position: pos,
+                        ..BackgroundLayer::color_only(None)
+                    }),
+                }
+            }
+        }
+        (PropertyId::BackgroundRepeat, PV::BgRepeats(repeats)) => {
+            for (i, rep) in repeats.into_iter().enumerate() {
+                match style.background.get_mut(i) {
+                    Some(layer) => layer.repeat = rep,
+                    None => style.background.push(BackgroundLayer {
+                        image: None,
+                        color: None,
+                        repeat: rep,
+                        ..BackgroundLayer::color_only(None)
+                    }),
+                }
+            }
+        }
+        // borders
+        (
+            PropertyId::Border | PropertyId::BorderTop | PropertyId::BorderRight
+            | PropertyId::BorderBottom | PropertyId::BorderLeft | PropertyId::Outline,
+            PV::Border(b),
+        ) => {
+            let color = b.color.unwrap_or(style.color);
+            match prop {
+                PropertyId::Border => {
+                    for i in 0..4 {
+                        style.border_width[i] = b.width;
+                        style.border_color[i] = color;
+                        style.border_style[i] = b.style;
+                    }
+                }
+                PropertyId::BorderTop => {
+                    style.border_width[0] = b.width;
+                    style.border_color[0] = color;
+                    style.border_style[0] = b.style;
+                }
+                PropertyId::BorderRight => {
+                    style.border_width[1] = b.width;
+                    style.border_color[1] = color;
+                    style.border_style[1] = b.style;
+                }
+                PropertyId::BorderBottom => {
+                    style.border_width[2] = b.width;
+                    style.border_color[2] = color;
+                    style.border_style[2] = b.style;
+                }
+                PropertyId::BorderLeft => {
+                    style.border_width[3] = b.width;
+                    style.border_color[3] = color;
+                    style.border_style[3] = b.style;
+                }
+                PropertyId::Outline => {
+                    style.outline_width = b.width;
+                    style.outline_color = Some(color);
+                }
+                _ => {}
+            }
+        }
+        (PropertyId::BorderWidth, PV::BorderWidths(w)) => style.border_width = w,
+        (PropertyId::BorderStyle, PV::BorderStyles(st)) => style.border_style = st,
+        (PropertyId::BorderColor, PV::Colors(colors)) => {
+            for i in 0..4 {
+                style.border_color[i] = colors[colors.len().min(i + 1) - 1];
+            }
+        }
+        (PropertyId::OutlineColor, PV::Color(c)) => style.outline_color = Some(c),
+        (PropertyId::OutlineWidth, PV::Num(v)) => style.outline_width = v,
+        (PropertyId::OutlineOffset, PV::Length(l)) => {
+            style.outline_offset = l.resolve(0.0).unwrap_or(0.0)
         }
         (PropertyId::BoxShadow, PV::Shadows(v)) => style.shadows = v,
         (PropertyId::TextShadow, PV::Shadows(v)) => style.text_shadows = v,
@@ -1241,17 +1521,37 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
         (PropertyId::LineClamp, PV::Order(v)) | (PropertyId::WebkitLineClamp, PV::Order(v)) => {
             style.line_clamp = v.max(0) as u32
         }
+        (PropertyId::TextDecoration, PV::TextDecor(t)) => {
+            style.underline = t.underline;
+            style.overline = t.overline;
+            style.line_through = t.line_through;
+            if let Some(c) = t.color {
+                style.underline_color = c;
+            }
+            if let Some(th) = t.thickness {
+                style.decoration_thickness = Some(th);
+            }
+        }
         (PropertyId::TextDecoration, PV::Keyword(k)) => {
             if k.contains("underline") {
                 style.underline = true;
             } else if k == "none" {
                 style.underline = false;
+                style.overline = false;
+                style.line_through = false;
             }
         }
-        (PropertyId::TextDecorationLine, PV::Keyword(k)) => {
-            style.underline = k.contains("underline");
+        (PropertyId::TextDecorationLine, PV::TextDecor(t)) => {
+            style.underline = t.underline;
+            style.overline = t.overline;
+            style.line_through = t.line_through;
         }
         (PropertyId::TextDecorationColor, PV::Color(c)) => style.underline_color = c,
+        (PropertyId::TextDecorationThickness, PV::Num(v)) => style.decoration_thickness = Some(v),
+        (PropertyId::VerticalAlign, PV::VAlign(v)) => style.vertical_align = v,
+        (PropertyId::Direction, PV::Keyword(k)) => {
+            style.direction_rtl = k == "rtl";
+        }
         (PropertyId::FlexDirection, PV::Keyword(k)) => {
             style.flex_direction = match &*k {
                 "row-reverse" => FlexDirection::RowReverse,
@@ -1294,6 +1594,8 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
             style.grid_template_columns = Some(t)
         }
         (PropertyId::GridTemplateRows, PV::GridTemplate(t)) => style.grid_template_rows = Some(t),
+        (PropertyId::GridAutoColumns, PV::GridTemplate(t)) => style.grid_auto_columns = Some(t),
+        (PropertyId::GridAutoRows, PV::GridTemplate(t)) => style.grid_auto_rows = Some(t),
         (PropertyId::GridAutoFlow, PV::Keyword(k)) => {
             style.grid_auto_flow_row = !k.contains("column")
         }
@@ -1325,13 +1627,43 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
             };
         }
         (PropertyId::AccentColor, PV::Color(c)) => style.accent_color = Some(c),
+        (PropertyId::CaretColor, PV::Color(c)) => style.caret_color = Some(c),
+        (PropertyId::ListStyleType, PV::Keyword(k)) => {
+            style.list_style = match k.as_str() {
+                "none" => ListStyle::None,
+                "circle" => ListStyle::Circle,
+                "square" => ListStyle::Square,
+                "decimal" | "decimal-leading-zero" | "lower-alpha" | "upper-alpha"
+                | "lower-roman" | "upper-roman" | "georgian" | "armenian" | "latin" => {
+                    ListStyle::Decimal
+                }
+                _ => ListStyle::Disc,
+            };
+        }
+        (PropertyId::WillChange, PV::Keyword(k)) => {
+            style.will_change_compositor = k.contains("transform")
+                || k.contains("opacity")
+                || k.contains("translate")
+                || k.contains("rotate")
+                || k.contains("scale")
+                || k.contains("filter");
+        }
         (PropertyId::Content, PV::Content(s)) => style.content = Some(s.to_string()),
         (PropertyId::Content, PV::NoneKw) => style.content = None,
         (PropertyId::Transition, PV::Transition(specs)) => {
             style.transition = build_transition(&specs);
         }
-        (PropertyId::TransitionProperty, PV::Transition(specs)) => {
-            style.transition.props = specs.iter().map(|s| s.property.clone()).collect();
+        (PropertyId::TransitionProperty, PV::TransitionProps(props)) => {
+            style.transition.props = props;
+        }
+        (PropertyId::TransitionDuration, PV::Times(times)) => {
+            style.transition.durations = times;
+        }
+        (PropertyId::TransitionDelay, PV::Times(times)) => {
+            style.transition.delays = times;
+        }
+        (PropertyId::TransitionTimingFunction, PV::Easings(easings)) => {
+            style.transition.easings = easings;
         }
         (PropertyId::Animation, PV::Animations(specs)) => {
             style.animations = specs;

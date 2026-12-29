@@ -6,13 +6,13 @@
 //! Inline-blocks inside paragraphs split paragraphs at v0.1 (documented gap).
 
 use crate::dom::NodeId;
-use crate::style::{ComputedStyle, Display as VDisplay, Position as VPosition};
+use crate::style::{ComputedStyle, Display as VDisplay, Position as VPosition, WhiteSpace as VWhiteSpace};
 use crate::text::{TextEngine, TextLayout};
-use crate::values::{Length, LineHeight};
-use std::collections::HashMap;
+use crate::values::Length;
+use std::collections::{HashMap, HashSet};
 use taffy::geometry::Point;
 use taffy::prelude::*;
-use taffy::style::{GridTemplateRepetition, Overflow};
+use taffy::style::Overflow;
 use taffy::tree::{Baselines, LayoutInput, LayoutOutput, RunMode, ScrollableOverflow};
 
 pub type TaffyNodeId = taffy::NodeId;
@@ -58,6 +58,8 @@ pub struct LayoutResult {
     pub scroll_content: HashMap<NodeId, (f32, f32)>,
     /// Root content height (for root scrolling).
     pub root_content_height: f32,
+    /// Prebuilt text layouts for form-control values/placeholders/selects.
+    pub control_text: HashMap<NodeId, TextLayout>,
 }
 
 pub struct LayoutInputCx<'a> {
@@ -68,6 +70,8 @@ pub struct LayoutInputCx<'a> {
     pub viewport_h: f32,
     pub dpr_scale: f32,
     pub image_sizes: &'a HashMap<String, (f32, f32)>,
+    /// Open `<details>` elements (non-summary children are skipped when closed).
+    pub details_open: &'a HashSet<NodeId>,
 }
 
 /// Compute layout for the document. Returns geometry in CSS px.
@@ -103,9 +107,11 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
         };
         match meta {
             LeafMeta::Paragraph { run, .. } => {
-                let pieces = collect_inline_pieces(dom, run);
-                let text = pieces_to_string(&pieces);
-                if text.is_empty() {
+                let owner = first_parent_of_run(dom, run);
+                let cs = styles.get(&owner).cloned().unwrap_or_default();
+                let pieces = collect_inline_pieces(dom, run, cs.white_space);
+                let (_, runs) = pieces_to_runs(&pieces, styles);
+                if runs.is_empty() {
                     return LayoutOutput::from_sizes_and_baselines(
                         Size {
                             width: 0.0,
@@ -120,16 +126,8 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
                     AvailableSpace::MaxContent => None,
                     AvailableSpace::MinContent => Some(0.0),
                 };
-                let container_style = ComputedStyle::default(); // replaced below
-                let _ = container_style;
-                // The paragraph inherits the OWNER's style; find it via the
-                // run's first node's ancestor chain — cheaper: pass owner via
-                // meta (we do) — but we can't clone style here cheaply; we
-                // accept a lookup:
-                // (owner style lookup happens through `run` parent)
-                let owner = first_parent_of_run(dom, run);
-                let cs = styles.get(&owner).cloned().unwrap_or_default();
-                let layout = text_engine.build_layout(&text, &cs, scale, max_w.map(|w| w / scale));
+                let layout =
+                    text_engine.build_layout_runs(&cs, &runs, scale, max_w.map(|w| w / scale));
                 let h = layout.height() / scale;
                 let w = layout.width() / scale;
                 let baseline = first_baseline(&layout).unwrap_or(h);
@@ -227,16 +225,22 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
             // build their final paint layout here.
             if let Some(LeafMeta::Paragraph { owner, run }) = tree.get_node_context(*ctn).cloned() {
                 let avail_w = cl.size.width;
-                let pieces = collect_inline_pieces(cx.dom, &run);
-                let text = pieces_to_string(&pieces);
                 let cs = cx.styles.get(&owner).cloned().unwrap_or_default();
-                if !text.trim().is_empty() {
-                    let tlayout = cx.text.build_layout(
-                        &text,
-                        &cs,
-                        cx.dpr_scale,
-                        Some(avail_w / cx.dpr_scale),
+                let pieces = collect_inline_pieces(cx.dom, &run, cs.white_space);
+                let (_, runs) = pieces_to_runs(&pieces, cx.styles);
+                if !runs.is_empty() {
+                    let max_adv = (avail_w / cx.dpr_scale).max(0.0);
+                    let single_line = matches!(
+                        cs.white_space,
+                        crate::style::WhiteSpace::Nowrap | crate::style::WhiteSpace::Pre
                     );
+                    let tlayout = if cs.text_overflow_ellipsis && single_line {
+                        cx.text
+                            .build_layout_runs_ellipsis(&cs, &runs, cx.dpr_scale, max_adv)
+                    } else {
+                        cx.text
+                            .build_layout_runs(&cs, &runs, cx.dpr_scale, Some(max_adv))
+                    };
                     let clamp = cs.line_clamp;
                     // Text starts inside the element's padding.
                     let pad_l = cs.padding[3].resolve(cl.size.width);
@@ -307,6 +311,7 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
         paragraphs,
         scroll_content,
         root_content_height,
+        control_text: HashMap::new(),
     }
 }
 
@@ -330,6 +335,78 @@ fn first_baseline(layout: &TextLayout) -> Option<f32> {
     None
 }
 
+/// One classified child of a block container.
+enum ChildSpec {
+    /// Block-level element (recursive subtree) with its own style.
+    Block(NodeId, ComputedStyle),
+    /// Inline run (text + inline elements) → one paragraph leaf.
+    Paragraph(Vec<NodeId>, ComputedStyle),
+    /// Image leaf.
+    Image(NodeId, ComputedStyle),
+}
+
+impl ChildSpec {
+    fn order(&self) -> i32 {
+        match self {
+            ChildSpec::Block(_, s) | ChildSpec::Image(_, s) => s.order,
+            ChildSpec::Paragraph(_, s) => s.order,
+        }
+    }
+    fn is_blockish(&self) -> bool {
+        matches!(self, ChildSpec::Block(..) | ChildSpec::Image(..))
+    }
+    fn margin_top(&self) -> Length {
+        match self {
+            ChildSpec::Block(_, s) | ChildSpec::Image(_, s) => s.margin[0],
+            ChildSpec::Paragraph(..) => Length::Px(0.0),
+        }
+    }
+    fn margin_bottom(&self) -> Length {
+        match self {
+            ChildSpec::Block(_, s) | ChildSpec::Image(_, s) => s.margin[2],
+            ChildSpec::Paragraph(..) => Length::Px(0.0),
+        }
+    }
+    fn set_margin_top(&mut self, v: Length) {
+        if let ChildSpec::Block(_, s) | ChildSpec::Image(_, s) = self {
+            s.margin[0] = v;
+        }
+    }
+    fn set_margin_bottom(&mut self, v: Length) {
+        if let ChildSpec::Block(_, s) | ChildSpec::Image(_, s) = self {
+            s.margin[2] = v;
+        }
+    }
+}
+
+/// Collapse adjacent vertical margins of block-level children (CSS margin
+/// collapsing for in-flow block siblings). Percentages resolve against the
+/// viewport width (containing block width is unknown pre-layout).
+fn collapse_sibling_margins(specs: &mut [ChildSpec], viewport_w: f32) {
+    let resolve = |l: &Length| l.resolve(viewport_w).unwrap_or(0.0);
+    for i in 1..specs.len() {
+        let a_bottom = resolve(&specs[i - 1].margin_bottom());
+        let b_top = resolve(&specs[i].margin_top());
+        if !specs[i - 1].is_blockish() || !specs[i].is_blockish() {
+            continue;
+        }
+        let collapsed = collapse_pair(a_bottom, b_top);
+        specs[i].set_margin_top(Length::Px(0.0));
+        specs[i - 1].set_margin_bottom(Length::Px(collapsed));
+    }
+}
+
+/// CSS margin collapse of two adjoining margins (positive + negative rule).
+fn collapse_pair(a: f32, b: f32) -> f32 {
+    if a >= 0.0 && b >= 0.0 {
+        a.max(b)
+    } else if a < 0.0 && b < 0.0 {
+        a.min(b)
+    } else {
+        a.max(b) + a.min(b)
+    }
+}
+
 fn build_subtree(
     cx: &mut LayoutInputCx,
     tree: &mut TaffyTree<LeafMeta>,
@@ -339,10 +416,14 @@ fn build_subtree(
     let style = cx.styles.get(&node).cloned().unwrap_or_default();
     let basis = (cx.viewport_w, cx.viewport_h);
 
-    // Classify children.
-    let mut taffy_children: Vec<TaffyNodeId> = Vec::new();
+    // Classify children into block / paragraph / image specs.
+    // `display: contents` promotes the element's children; closed <details>
+    // hide everything but the <summary>.
+    let mut specs: Vec<ChildSpec> = Vec::new();
+    let mut worklist: Vec<NodeId> = cx.dom.children(node).collect();
+    worklist.reverse();
     let mut inline_run: Vec<NodeId> = Vec::new();
-    for child in cx.dom.children(node).collect::<Vec<_>>() {
+    while let Some(child) = worklist.pop() {
         let cdata = cx.dom.node(child);
         match &cdata.data {
             crate::dom::NodeData::Text(t) => {
@@ -352,28 +433,70 @@ fn build_subtree(
             }
             crate::dom::NodeData::Element(_) => {
                 let cs = cx.styles.get(&child).cloned().unwrap_or_default();
-                match cs.display {
-                    VDisplay::None | VDisplay::Contents => {}
-                    VDisplay::Inline => inline_run.push(child),
-                    _ => {
-                        flush_inline_run(cx, tree, &mut inline_run, &mut taffy_children, node_map);
-                        let tn = build_subtree(cx, tree, child, node_map);
-                        taffy_children.push(tn);
+                if cs.display == VDisplay::None {
+                    continue;
+                }
+                // Closed details: skip children except the summary.
+                if cx.dom.node(node).tag() == "details"
+                    && !cx.details_open.contains(&node)
+                    && cx.dom.node(child).tag() != "summary"
+                {
+                    continue;
+                }
+                if cs.display == VDisplay::Contents {
+                    // Promote this element's children in place.
+                    let grand: Vec<NodeId> = cx.dom.children(child).collect();
+                    for g in grand.into_iter().rev() {
+                        worklist.push(g);
                     }
+                    continue;
+                }
+                if cs.display == VDisplay::Inline {
+                    inline_run.push(child);
+                    continue;
+                }
+                // Block-level: flush the pending inline run.
+                flush_inline_spec(cx, node, &mut inline_run, &mut specs);
+                let is_img = cx.dom.node(child).tag() == "img";
+                if is_img {
+                    specs.push(ChildSpec::Image(child, cs));
+                } else {
+                    specs.push(ChildSpec::Block(child, cs));
                 }
             }
             _ => {}
         }
     }
-    // Capture the trailing inline run as a paragraph spec (not yet a node).
-    let tail_run = if inline_run
-        .iter()
-        .any(|&n| cx.dom.node(n).is_text() || has_inline_text(cx.dom, n))
+    flush_inline_spec(cx, node, &mut inline_run, &mut specs);
+
+    // Flex/grid `order` reorders items (stable: equal orders keep DOM order).
+    if matches!(style.display, VDisplay::Flex | VDisplay::Grid)
+        && specs.iter().any(|s| s.order() != 0)
     {
-        Some(std::mem::take(&mut inline_run))
-    } else {
-        None
-    };
+        specs.sort_by_key(|s| s.order());
+    }
+
+    // Block-flow margin collapsing: adjacent siblings (+ parent edge when the
+    // parent has no padding/border to separate them).
+    let mut parent_margin_top_override: Option<Length> = None;
+    let parent_is_block_flow = style.display == VDisplay::Block;
+    if parent_is_block_flow && specs.iter().any(|s| s.is_blockish()) {
+        collapse_sibling_margins(&mut specs, cx.viewport_w);
+        let no_separator =
+            style.padding[0].resolve(cx.viewport_w) == 0.0 && style.border_width[0] == 0.0;
+        if no_separator {
+            if let Some(first) = specs.first_mut() {
+                let parent_top = style.margin[0].resolve(cx.viewport_w).unwrap_or(0.0);
+                let child_top = first.margin_top().resolve(cx.viewport_w).unwrap_or(0.0);
+                if first.is_blockish() && (parent_top != 0.0 || child_top != 0.0) {
+                    let collapsed = collapse_pair(parent_top, child_top);
+                    first.set_margin_top(Length::Px(0.0));
+                    // The combined margin sits outside the parent.
+                    parent_margin_top_override = Some(Length::Px(collapsed));
+                }
+            }
+        }
+    }
 
     let is_img = cx.dom.node(node).tag() == "img";
     if is_img {
@@ -398,15 +521,63 @@ fn build_subtree(
         return tn;
     }
 
+    let mut taffy_children: Vec<TaffyNodeId> = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        match spec {
+            ChildSpec::Block(id, _) => {
+                let tn = build_subtree(cx, tree, *id, node_map);
+                taffy_children.push(tn);
+            }
+            ChildSpec::Image(id, cs) => {
+                let src = cx
+                    .dom
+                    .node(*id)
+                    .element()
+                    .and_then(|e| e.attr("src"))
+                    .unwrap_or("")
+                    .to_string();
+                let intrinsic = cx.image_sizes.get(&src).copied();
+                let tn = tree
+                    .new_leaf_with_context(
+                        to_taffy_style(cs, basis, false),
+                        LeafMeta::Image {
+                            owner: *id,
+                            intrinsic,
+                        },
+                    )
+                    .expect("img leaf");
+                node_map.insert(*id, tn);
+                taffy_children.push(tn);
+            }
+            ChildSpec::Paragraph(run, owner_style) => {
+                let mut st = to_taffy_style(owner_style, basis, false);
+                st.display = taffy::Display::Block;
+                let tn = tree
+                    .new_leaf_with_context(
+                        st,
+                        LeafMeta::Paragraph {
+                            owner: node,
+                            run: run.clone(),
+                        },
+                    )
+                    .expect("paragraph leaf");
+                taffy_children.push(tn);
+            }
+        }
+    }
+
     // A block element whose content is a single inline run IS the text leaf:
     // taffy then sizes it by measuring the paragraph directly (like real
     // engines), instead of wrapping an empty-sized container around a leaf.
     if taffy_children.is_empty() {
-        if let Some(run) = tail_run {
+        if let Some(ChildSpec::Paragraph(run, _)) = specs.first() {
             let tn = tree
                 .new_leaf_with_context(
                     to_taffy_style(&style, basis, false),
-                    LeafMeta::Paragraph { owner: node, run },
+                    LeafMeta::Paragraph {
+                        owner: node,
+                        run: run.clone(),
+                    },
                 )
                 .expect("text leaf");
             node_map.insert(node, tn);
@@ -419,31 +590,24 @@ fn build_subtree(
         return tn;
     }
 
-    // Mixed content: block children + trailing inline run(s) → the trailing
-    // run becomes a paragraph leaf child (v0.1 simplification).
-    if let Some(run) = tail_run {
-        let owner = node;
-        let mut st = to_taffy_style(&style, basis, false);
-        st.display = taffy::Display::Block;
-        let tn = tree
-            .new_leaf_with_context(st, LeafMeta::Paragraph { owner, run })
-            .expect("paragraph leaf");
-        taffy_children.push(tn);
+    let mut parent_style_final = style.clone();
+    if let Some(m) = parent_margin_top_override {
+        parent_style_final.margin[0] = m;
     }
 
     let tn = tree
-        .new_with_children(to_taffy_style(&style, basis, false), &taffy_children)
+        .new_with_children(to_taffy_style(&parent_style_final, basis, false), &taffy_children)
         .expect("container node");
     node_map.insert(node, tn);
     tn
 }
 
-fn flush_inline_run(
-    cx: &mut LayoutInputCx,
-    tree: &mut TaffyTree<LeafMeta>,
+/// Flush the pending inline run as a paragraph spec (style = owner's).
+fn flush_inline_spec(
+    cx: &LayoutInputCx,
+    owner: NodeId,
     run: &mut Vec<NodeId>,
-    out: &mut Vec<TaffyNodeId>,
-    node_map: &mut HashMap<NodeId, TaffyNodeId>,
+    specs: &mut Vec<ChildSpec>,
 ) {
     if run.is_empty() {
         return;
@@ -451,27 +615,12 @@ fn flush_inline_run(
     let has_text = run
         .iter()
         .any(|&n| cx.dom.node(n).is_text() || has_inline_text(cx.dom, n));
+    let run_taken = std::mem::take(run);
     if !has_text {
-        run.clear();
         return;
     }
-    let owner = cx.dom.parent(run[0]).unwrap_or(cx.dom.document);
     let style = cx.styles.get(&owner).cloned().unwrap_or_default();
-    let mut st = to_taffy_style(&style, (cx.viewport_w, cx.viewport_h), false);
-    st.display = taffy::Display::Block;
-    let run_taken = std::mem::take(run);
-    let tn = tree
-        .new_leaf_with_context(
-            st,
-            LeafMeta::Paragraph {
-                owner,
-                run: run_taken,
-            },
-        )
-        .expect("paragraph leaf");
-    // Paragraph leaves are NOT element nodes: they stay out of node_map so the
-    // result walk treats them via their leaf context (paragraph building).
-    out.push(tn);
+    specs.push(ChildSpec::Paragraph(run_taken, style));
 }
 
 fn has_inline_text(dom: &crate::dom::Dom, n: NodeId) -> bool {
@@ -492,30 +641,51 @@ pub enum InlinePiece {
     Text { text: String, style_node: NodeId },
 }
 
-pub fn collect_inline_pieces(dom: &crate::dom::Dom, run: &[NodeId]) -> Vec<InlinePiece> {
+/// Collect inline pieces with `white-space`-aware collapsing. Each piece's
+/// `style_node` is the nearest *element* ancestor (text nodes have no
+/// computed style of their own; the styling element wins).
+pub fn collect_inline_pieces(
+    dom: &crate::dom::Dom,
+    run: &[NodeId],
+    ws: VWhiteSpace,
+) -> Vec<InlinePiece> {
     let mut out = Vec::new();
-    fn visit(dom: &crate::dom::Dom, n: NodeId, out: &mut Vec<InlinePiece>) {
+    fn nearest_element(dom: &crate::dom::Dom, mut n: NodeId) -> NodeId {
+        while !dom.node(n).is_element() {
+            match dom.parent(n) {
+                Some(p) => n = p,
+                None => return n,
+            }
+        }
+        n
+    }
+    fn visit(
+        dom: &crate::dom::Dom,
+        n: NodeId,
+        ws: VWhiteSpace,
+        out: &mut Vec<InlinePiece>,
+    ) {
         let d = dom.node(n);
         match &d.data {
             crate::dom::NodeData::Text(t) => {
-                let text = collapse_ws(t);
+                let text = collapse_ws(t, ws);
                 if !text.is_empty() {
                     out.push(InlinePiece::Text {
                         text,
-                        style_node: n,
+                        style_node: nearest_element(dom, n),
                     });
                 }
             }
             crate::dom::NodeData::Element(_) => {
                 for c in dom.children(n) {
-                    visit(dom, c, out);
+                    visit(dom, c, ws, out);
                 }
             }
             _ => {}
         }
     }
     for &n in run {
-        visit(dom, n, &mut out);
+        visit(dom, n, ws, &mut out);
     }
     // Merge adjacent pieces with identical style nodes.
     let mut merged: Vec<InlinePiece> = Vec::new();
@@ -538,12 +708,39 @@ pub fn collect_inline_pieces(dom: &crate::dom::Dom, run: &[NodeId]) -> Vec<Inlin
         merged.push(piece);
     }
     if let Some(InlinePiece::Text { text, .. }) = merged.first_mut() {
-        *text = text.trim_start_matches(' ').to_string();
+        // Collapse modes trim the leading space at line starts; pre modes keep it.
+        if matches!(ws, VWhiteSpace::Normal | VWhiteSpace::Nowrap | VWhiteSpace::PreLine) {
+            *text = text.trim_start_matches(' ').to_string();
+        }
     }
     merged
 }
 
-pub fn collapse_ws(t: &str) -> String {
+pub fn collapse_ws(t: &str, ws: VWhiteSpace) -> String {
+    match ws {
+        VWhiteSpace::Pre | VWhiteSpace::PreWrap => return t.to_string(),
+        VWhiteSpace::PreLine => {
+            // Collapse spaces/tabs, preserve segment breaks (newlines).
+            let mut out = String::with_capacity(t.len());
+            let mut last_ws = false;
+            for c in t.chars() {
+                if c == '\n' {
+                    out.push('\n');
+                    last_ws = false;
+                } else if c.is_whitespace() {
+                    if !last_ws {
+                        out.push(' ');
+                    }
+                    last_ws = true;
+                } else {
+                    out.push(c);
+                    last_ws = false;
+                }
+            }
+            return out;
+        }
+        _ => {}
+    }
     let mut out = String::with_capacity(t.len());
     let mut last_ws = false;
     for c in t.chars() {
@@ -560,17 +757,20 @@ pub fn collapse_ws(t: &str) -> String {
     out
 }
 
-fn pieces_to_string(pieces: &[InlinePiece]) -> String {
-    let mut s = String::new();
+/// Concatenate pieces into styled runs for parley: exact byte ranges per piece.
+pub fn pieces_to_runs(
+    pieces: &[InlinePiece],
+    styles: &HashMap<NodeId, ComputedStyle>,
+) -> (String, Vec<(String, ComputedStyle)>) {
+    let mut text = String::new();
+    let mut runs = Vec::new();
     for p in pieces {
-        if let InlinePiece::Text { text, .. } = p {
-            if !s.is_empty() && !s.ends_with(' ') && !text.starts_with(' ') {
-                s.push(' ');
-            }
-            s.push_str(text);
-        }
+        let InlinePiece::Text { text: t, style_node } = p;
+        let st = styles.get(style_node).cloned().unwrap_or_default();
+        text.push_str(t);
+        runs.push((t.clone(), st));
     }
-    s
+    (text, runs)
 }
 
 // ---------------------------------------------------------------------------
@@ -639,13 +839,18 @@ pub fn to_taffy_style(s: &ComputedStyle, _basis: (f32, f32), is_root: bool) -> S
         _ => Display::Block,
     };
     let position = match s.position {
-        VPosition::Absolute | VPosition::Fixed => Position::Absolute,
-        VPosition::Relative | VPosition::Sticky => Position::Relative,
+        VPosition::Absolute => Position::Absolute,
+        // taffy positions Fixed relative to the root/viewport, which matches
+        // CSS closely enough for the paint-time scroll reset we apply.
+        VPosition::Fixed => Position::Fixed,
+        VPosition::Sticky => Position::Sticky,
+        VPosition::Relative => Position::Relative,
         VPosition::Static => Position::Static,
     };
     let mut st = Style::default();
     st.display = display;
     st.position = position;
+    st.align_self = s.align_self.map(|a| align_of(&a, true));
     st.size = Size {
         width: dim_of(&s.width),
         height: dim_of(&s.height),
@@ -725,6 +930,20 @@ pub fn to_taffy_style(s: &ComputedStyle, _basis: (f32, f32), is_root: bool) -> S
         if let Some(t) = &s.grid_template_rows {
             st.grid_template_rows = tracks_to_taffy(&t.tracks);
         }
+        if let Some(t) = &s.grid_auto_columns {
+            st.grid_auto_columns = t.tracks.iter().map(track_pair).collect();
+        }
+        if let Some(t) = &s.grid_auto_rows {
+            st.grid_auto_rows = t.tracks.iter().map(track_pair).collect();
+        }
+        st.grid_column = Line {
+            start: grid_placement_of(&s.grid_col.start),
+            end: grid_placement_of(&s.grid_col.end),
+        };
+        st.grid_row = Line {
+            start: grid_placement_of(&s.grid_row.start),
+            end: grid_placement_of(&s.grid_row.end),
+        };
     }
     if is_root {
         st.overflow = Point {
@@ -753,6 +972,15 @@ fn overflow_of(o: crate::style::Overflow) -> Overflow {
         crate::style::Overflow::Visible => Overflow::Visible,
         crate::style::Overflow::Hidden => Overflow::Hidden,
         crate::style::Overflow::Scroll | crate::style::Overflow::Auto => Overflow::Scroll,
+    }
+}
+
+fn grid_placement_of(g: &crate::decl::GridLine) -> taffy::style::GridPlacement {
+    use taffy::style::GridPlacement as GP;
+    match g {
+        crate::decl::GridLine::Auto => GP::Auto,
+        crate::decl::GridLine::Line(i) => GP::from_line_index(*i as i16),
+        crate::decl::GridLine::Span(n) => GP::from_span((*n as u16).max(1)),
     }
 }
 

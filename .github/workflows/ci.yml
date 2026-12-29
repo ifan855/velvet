@@ -65,6 +65,43 @@ jobs:
           path: crates/velvet/tests/golden/
           if-no-files-found: ignore
 
+  golden-regen:
+    name: regenerate goldens (manual)
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # SDL3 from the vendored source (no system package needed).
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libclang-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxext-dev \
+            libxfixes-dev libxss-dev libxinerama-dev libxrender-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev libasound2-dev
+
+      - name: Install lavapipe
+        run: |
+          sudo apt-get install -y mesa-vulkan-drivers vulkan-tools
+
+      - name: Regenerate goldens from current renders
+        run: cargo test -p velvet --test golden --features velvet-backend-sdl3/bundled
+        env:
+          SDL_UNIX_CONSOLE_BUILD: "ON"
+          GOLDEN_UPDATE: "1"
+
+      - name: Upload regenerated goldens
+        uses: actions/upload-artifact@v4
+        with:
+          name: goldens-regenerated
+          path: crates/velvet/tests/golden/*.png
+          if-no-files-found: error
+
   android:
     name: android cross-compile (arm64)
     runs-on: ubuntu-latest
@@ -86,14 +123,27 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build cdylib (arm64, bundled SDL3 via NDK toolchain)
+      - name: Build SDL3 backend cdylib (arm64, bundled SDL3 via NDK toolchain)
         run: cargo ndk -t arm64-v8a build --release -p velvet-backend-sdl3 --features bundled --lib
         env:
           SDL_UNIX_CONSOLE_BUILD: "ON"
 
-      - name: Upload artifact
+      - name: Build NativeActivity cdylib (arm64, zero-Java GUI backend)
+        run: cargo ndk -t arm64-v8a build --release -p velvet-backend-android --lib
+
+      - name: Package demo APK (no Gradle)
+        run: ./scripts/package-apk.sh
+
+      - name: Upload SDL3 .so artifact
         uses: actions/upload-artifact@v4
         with:
           name: velvet-android-arm64
           path: target/aarch64-linux-android/release/libvelvet_backend_sdl3.so
           if-no-files-found: warn
+
+      - name: Upload demo APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: velvet-demo-apk
+          path: target/apk/velvet-demo-arm64.apk
+          if-no-files-found: error

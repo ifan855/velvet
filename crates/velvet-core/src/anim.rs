@@ -124,10 +124,9 @@ pub fn apply_prop(style: &mut ComputedStyle, prop: &PropertyId, v: &PropValue) {
             if let Some(top) = style.background.last_mut() {
                 top.color = Some(*c);
             } else {
-                style.background.push(crate::values::BackgroundLayer {
-                    color: Some(*c),
-                    image: None,
-                });
+                style
+                    .background
+                    .push(crate::values::BackgroundLayer::color_only(Some(*c)));
             }
         }
         (BoxShadow, PropValue::Shadows(s)) => style.shadows = s.clone(),
@@ -286,6 +285,8 @@ pub struct RunningAnim {
     pub keyframes: crate::css::KeyframesRule,
     pub start_time: f64,
     pub duration: f32, // seconds for ONE iteration
+    /// Frozen evaluation time while `animation-play-state: paused`.
+    pub paused_at: Option<f64>,
 }
 
 impl AnimationTimeline {
@@ -322,6 +323,7 @@ impl AnimationTimeline {
             PropertyId::PaddingBottom,
             PropertyId::PaddingLeft,
             PropertyId::FontSize,
+            PropertyId::FontWeight,
             PropertyId::LetterSpacing,
             PropertyId::Top,
             PropertyId::Right,
@@ -384,7 +386,7 @@ impl AnimationTimeline {
         }
         for (n, a) in &self.anims {
             if n == &node {
-                if let Some(v) = self.anim_value(a, prop, now) {
+                if let Some(v) = self.anim_value(a, prop, now, None) {
                     return Some(v);
                 }
             }
@@ -405,15 +407,25 @@ impl AnimationTimeline {
     }
 
     /// Evaluate keyframe animations: returns per-node property overrides.
-    pub fn anim_value(&self, a: &RunningAnim, prop: &PropertyId, now: f64) -> Option<PropValue> {
-        if matches!(a.spec.play_state, crate::decl::AnimPlayState::Paused) {
-            return None;
-        }
-        let elapsed = (now - a.start_time) as f32 - a.spec.delay;
+    /// `underlying` is the un-animated computed style, used to synthesize
+    /// missing keyframes per css-animations §4.5.1.
+    pub fn anim_value(
+        &self,
+        a: &RunningAnim,
+        prop: &PropertyId,
+        now: f64,
+        underlying: Option<&ComputedStyle>,
+    ) -> Option<PropValue> {
+        // Paused animations freeze at the pause instant.
+        let eval_now = match a.spec.play_state {
+            crate::decl::AnimPlayState::Paused => a.paused_at.unwrap_or(now),
+            crate::decl::AnimPlayState::Running => now,
+        };
+        let elapsed = (eval_now - a.start_time) as f32 - a.spec.delay;
         if elapsed < 0.0 {
             // Before delay: fill backwards if requested.
             if matches!(a.spec.fill, AnimFill::Backwards | AnimFill::Both) {
-                return self.eval_frames(prop, a.keyframes.frames.first()?);
+                return self.eval_frames(prop, a.keyframes.frames.first()?, underlying);
             }
             return None;
         }
@@ -460,31 +472,39 @@ impl AnimationTimeline {
             .or_else(|| Some(a.spec.easing.clone()))
             .unwrap_or(Easing::Ease);
         let e = easing.evaluate(seg);
-        for d in &f1.decls {
-            if d.prop == *prop {
-                let to = decl_to_prop(&d.raw, &d.prop);
-                if let Some(to) = to {
-                    for d0 in &f0.decls {
-                        if d0.prop == *prop {
-                            if let Some(from) = decl_to_prop(&d0.raw, &d0.prop) {
-                                return Some(lerp_props(&from, &to, e, 0.0));
-                            }
-                        }
-                    }
-                    return Some(to);
-                }
-            }
+        // Missing-keyframe synthesis: absent keyframe sides fall back to the
+        // underlying computed value (css-animations §4.5.1).
+        let to = f1
+            .decls
+            .iter()
+            .find(|d| d.prop == *prop)
+            .and_then(|d| decl_to_prop(&d.raw, &d.prop))
+            .or_else(|| underlying.map(|u| extract_prop(u, prop)));
+        let from = f0
+            .decls
+            .iter()
+            .find(|d| d.prop == *prop)
+            .and_then(|d| decl_to_prop(&d.raw, &d.prop))
+            .or_else(|| underlying.map(|u| extract_prop(u, prop)));
+        match (from, to) {
+            (Some(f), Some(t)) => Some(lerp_props(&f, &t, e, 0.0)),
+            (None, Some(t)) => Some(t),
+            _ => None,
         }
-        None
     }
 
-    fn eval_frames(&self, prop: &PropertyId, frame: &crate::css::Keyframe) -> Option<PropValue> {
+    fn eval_frames(
+        &self,
+        prop: &PropertyId,
+        frame: &crate::css::Keyframe,
+        underlying: Option<&ComputedStyle>,
+    ) -> Option<PropValue> {
         for d in &frame.decls {
             if d.prop == *prop {
                 return decl_to_prop(&d.raw, &d.prop);
             }
         }
-        None
+        underlying.map(|u| extract_prop(u, prop))
     }
 
     /// Advance to `now`: returns true if anything is still animating.
@@ -498,6 +518,29 @@ impl AnimationTimeline {
     pub fn is_animating(&self, node: crate::dom::NodeId) -> bool {
         self.transitions.iter().any(|(n, _)| n == &node)
             || self.anims.iter().any(|(n, _)| n == &node)
+    }
+
+    /// Whether every running animation targets compositor-only properties
+    /// (transform/translate/rotate/scale/opacity). Those are applied at paint
+    /// time without relayout — the engine skips layout for them.
+    pub fn compositor_only(&self) -> bool {
+        const COMPOSITOR_PROPS: &[PropertyId] = &[
+            PropertyId::Transform,
+            PropertyId::Translate,
+            PropertyId::Rotate,
+            PropertyId::Scale,
+            PropertyId::Opacity,
+        ];
+        self.transitions
+            .iter()
+            .all(|(_, t)| COMPOSITOR_PROPS.contains(&t.prop))
+            && self.anims.iter().all(|(_, a)| {
+                a.keyframes.frames.iter().all(|f| {
+                    f.decls
+                        .iter()
+                        .all(|d| COMPOSITOR_PROPS.contains(&d.prop))
+                })
+            })
     }
 
     pub fn drop_transitions_for(&mut self, node: crate::dom::NodeId) {
@@ -606,6 +649,7 @@ pub fn start_animations(
                     keyframes: kf.clone(),
                     start_time: now,
                     duration,
+                    paused_at: None,
                 },
             ));
         }

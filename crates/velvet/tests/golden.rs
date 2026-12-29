@@ -181,6 +181,16 @@ fn golden_path(name: &str) -> std::path::PathBuf {
 
 fn compare(name: &str, rendered: &[u8], w: u32, h: u32) {
     let path = golden_path(name);
+    // GOLDEN_UPDATE=1 regenerates the committed goldens from the current
+    // render (used by the `golden-regen` workflow after intentional visual
+    // changes; commit the updated PNGs together with the change).
+    if std::env::var("GOLDEN_UPDATE").as_deref() == Ok("1") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let img = image::RgbaImage::from_raw(w, h, rendered.to_vec()).expect("png");
+        img.save(&path).expect("save golden");
+        eprintln!("golden updated: {}", path.display());
+        return;
+    }
     match std::fs::read(&path) {
         Ok(golden) => {
             let expected = image::load_from_memory(&golden)

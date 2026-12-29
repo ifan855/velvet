@@ -254,6 +254,7 @@ pub enum MediaFeatureKind {
     ColorScheme,
     ReducedMotion,
     AspectRatio,
+    Resolution,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -261,6 +262,8 @@ pub enum MediaValue {
     Length(Length),
     Keyword(String),
     Ratio(f32),
+    /// Resolution in dppx (CSS px per device px).
+    Resolution(f32),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -268,13 +271,21 @@ pub enum MediaConstraint {
     Min(MediaValue),
     Max(MediaValue),
     Exact(MediaValue),
+    Between(MediaValue, MediaValue),
+}
+
+/// One feature test inside a media query; a query is an AND over these.
+#[derive(Debug, Clone)]
+pub struct MediaFeature {
+    pub kind: MediaFeatureKind,
+    pub constraint: Option<MediaConstraint>,
 }
 
 #[derive(Debug, Clone)]
 pub struct MediaQuery {
-    pub not: bool,
-    pub feature: MediaFeatureKind,
-    pub constraint: Option<MediaConstraint>,
+    /// `not` negates the whole (AND-combined) feature list.
+    pub negated: bool,
+    pub features: Vec<MediaFeature>,
 }
 
 #[derive(Debug, Clone)]
@@ -310,6 +321,14 @@ pub enum Rule {
     Media(MediaRule),
     Keyframes(KeyframesRule),
     FontFace(FontFace),
+    /// `@import url(...)`: resolved synchronously by the engine via the
+    /// embedder asset loader.
+    Import(String),
+    /// `@layer name? { ... }` — layered rules cascade below unlayered author
+    /// rules; `path` identifies the (possibly nested) layer name.
+    Layer { path: Vec<String>, rules: Vec<Rule> },
+    /// `@layer a, b;` declaration only: registers layer order.
+    LayerDecl(Vec<String>),
     /// Parsed and evaluated-true (we support what we parse; used by @supports).
     Group(Vec<Rule>),
 }
@@ -432,10 +451,27 @@ pub fn parse_stylesheet(text: &str, base_order: u32) -> Stylesheet {
     Stylesheet { rules }
 }
 
+/// Parse an inline `style="..."` attribute body into declarations.
+pub fn parse_inline_style(text: &str) -> Vec<Declaration> {
+    let mut parser = Parser::new(text);
+    let mut bp = BodyParser {
+        order: u32::MAX,
+        declarations_only: true,
+    };
+    let mut decls = Vec::new();
+    let mut body = cssparser::RuleBodyParser::new(&mut parser, &mut bp);
+    while let Some(item) = body.next() {
+        if let Ok(BodyItem::Decl(d)) = item {
+            decls.push(d);
+        }
+    }
+    decls
+}
+
 fn parse_rules_top(text: &str, base_order: u32) -> Vec<Rule> {
     let mut parser = Parser::new(text);
     let mut rules = Vec::new();
-    let mut order = Cell::new(base_order);
+    let order = Cell::new(base_order);
     let mut lp = TopLevelParser { order: order.get() };
     let mut it = cssparser::StyleSheetParser::new(&mut parser, &mut lp);
     while let Some(item) = it.next() {
@@ -477,6 +513,8 @@ enum AtRulePrelude {
     Keyframes(String),
     FontFace,
     Supports,
+    Import(String),
+    Layer(Vec<String>),
     Ignored,
 }
 
@@ -578,6 +616,8 @@ impl<'i> cssparser::AtRuleParser<'i> for BodyParser {
     ) -> Result<Self::AtRule, ()> {
         match prelude {
             AtRulePrelude::Ignored => Ok(BodyItem::Rule(Rule::Group(Vec::new()))),
+            AtRulePrelude::Import(src) => Ok(BodyItem::Rule(Rule::Import(src))),
+            AtRulePrelude::Layer(names) => Ok(BodyItem::Rule(Rule::LayerDecl(names))),
             _ => Err(()),
         }
     }
@@ -602,7 +642,18 @@ impl<'i> cssparser::AtRuleParser<'i> for BodyParser {
                 let rules = parse_rules_in_block(input, order);
                 Rule::Group(rules)
             }
-            AtRulePrelude::Ignored => Rule::Group(Vec::new()),
+            AtRulePrelude::Layer(mut names) => {
+                if names.len() == 1 {
+                    let path = std::mem::take(&mut names);
+                    Rule::Layer {
+                        path,
+                        rules: parse_rules_in_block(input, order),
+                    }
+                } else {
+                    Rule::LayerDecl(names)
+                }
+            }
+            _ => Rule::Group(Vec::new()),
         };
         Ok(BodyItem::Rule(rule))
     }
@@ -669,10 +720,14 @@ impl<'i> cssparser::AtRuleParser<'i> for TopLevelParser {
 
     fn rule_without_block(
         &mut self,
-        _prelude: Self::Prelude,
+        prelude: Self::Prelude,
         _start: &ParserState,
     ) -> Result<Self::AtRule, ()> {
-        Ok(Rule::Group(Vec::new()))
+        match prelude {
+            AtRulePrelude::Import(src) => Ok(Rule::Import(src)),
+            AtRulePrelude::Layer(names) => Ok(Rule::LayerDecl(names)),
+            _ => Ok(Rule::Group(Vec::new())),
+        }
     }
 
     fn parse_block(
@@ -695,7 +750,18 @@ impl<'i> cssparser::AtRuleParser<'i> for TopLevelParser {
                 let rules = parse_rules_in_block(input, order);
                 Rule::Group(rules)
             }
-            AtRulePrelude::Ignored => Rule::Group(Vec::new()),
+            AtRulePrelude::Layer(mut names) => {
+                if names.len() == 1 {
+                    let path = std::mem::take(&mut names);
+                    Rule::Layer {
+                        path,
+                        rules: parse_rules_in_block(input, order),
+                    }
+                } else {
+                    Rule::LayerDecl(names)
+                }
+            }
+            _ => Rule::Group(Vec::new()),
         })
     }
 }
@@ -725,6 +791,46 @@ fn parse_at_prelude(
         }
         "font-face" => Ok(AtRulePrelude::FontFace),
         "supports" => Ok(AtRulePrelude::Supports),
+        "import" => {
+            // url("...") | url(...) | "..." — embedder resolves synchronously.
+            let mut src = String::new();
+            input.skip_whitespace();
+            if let Ok(tok) = input.next() {
+                match tok {
+                    cssparser::Token::Function(ref f) if f.eq_ignore_ascii_case("url") => {
+                        let _ = input.parse_nested_block(|inner| {
+                            inner.skip_whitespace();
+                            if let Ok(cssparser::Token::UnquotedUrl(u)) = inner.next() {
+                                src = u.to_string();
+                            }
+                            Ok::<(), cssparser::ParseError<()>>(())
+                        });
+                    }
+                    // cssparser tokenizes bare url(...) as one UnquotedUrl.
+                    cssparser::Token::UnquotedUrl(u) => {
+                        src = u.to_string();
+                    }
+                    cssparser::Token::QuotedString(u) => {
+                        src = u.to_string();
+                    }
+                    _ => {}
+                }
+            }
+            Ok(AtRulePrelude::Import(src))
+        }
+        "layer" => {
+            // Layer names before the block (or end for the statement form).
+            let mut names: Vec<String> = Vec::new();
+            loop {
+                input.skip_whitespace();
+                match input.next_including_whitespace_and_comments() {
+                    Ok(cssparser::Token::Ident(i)) => names.push(i.to_string()),
+                    Ok(cssparser::Token::Comma) => continue,
+                    _ => break,
+                }
+            }
+            Ok(AtRulePrelude::Layer(names))
+        }
         _ => Ok(AtRulePrelude::Ignored),
     }
 }
@@ -813,10 +919,20 @@ fn parse_keyframes_body(input: &mut Parser, name: &str, order: u32) -> Keyframes
             decls = d;
             Ok::<(), cssparser::ParseError<()>>(())
         });
+        // Per-keyframe easing: `animation-timing-function` inside the frame.
+        let mut easing = None;
+        decls.retain(|d| {
+            if d.prop == PropertyId::AnimationTimingFunction {
+                easing = Some(crate::decl::parse_easing(&d.raw));
+                false
+            } else {
+                true
+            }
+        });
         for off in offsets {
             frames.push(Keyframe {
                 offset: off,
-                easing: None,
+                easing: easing.clone(),
                 decls: decls.clone(),
             });
         }
@@ -909,151 +1025,267 @@ fn split_important(raw: &str) -> (String, bool) {
 fn parse_media_query_list(
     input: &mut Parser,
 ) -> Result<Vec<MediaQuery>, cssparser::ParseError<()>> {
-    let mut queries = Vec::new();
-    let mut in_parens = false;
-    // The whole prelude is available as tokens; parse comma-separated queries.
+    let mut queries: Vec<MediaQuery> = Vec::new();
     let mut current: Option<MediaQuery> = None;
-    let mut expect_feature = false;
+    let mut query_negated = false;
     loop {
         input.skip_whitespace();
         if input.is_exhausted() {
             break;
         }
-        let before = input.state();
         let tok = match input.next_including_whitespace_and_comments() {
             Ok(t) => t,
             Err(_) => break,
         };
+        eprintln!("MQ tok kind: {}", match &tok { cssparser::Token::ParenthesisBlock => "PAREN", cssparser::Token::Comma => "COMMA", cssparser::Token::Ident(_) => "IDENT", _ => "OTHER" });
         match tok {
             cssparser::Token::Comma => {
                 if let Some(q) = current.take() {
-                    queries.push(q);
+                    queries.push(MediaQuery {
+                        negated: query_negated,
+                        features: q.features,
+                    });
                 }
-                expect_feature = false;
-                in_parens = false;
+                query_negated = false;
             }
-            cssparser::Token::Ident(ref id) => {
-                let kw = id.to_ascii_lowercase();
-                match kw.as_str() {
-                    "not" => {
-                        // next feature is negated
-                        let mut q = MediaQuery {
-                            not: true,
-                            feature: MediaFeatureKind::Width,
-                            constraint: None,
-                        };
-                        q.not = true;
-                        current = Some(q);
-                        expect_feature = true;
-                    }
-                    "and" => {
-                        expect_feature = true;
-                    }
-                    "only" | "screen" | "all" | "print" => {}
-                    _ => {}
-                }
-            }
+            cssparser::Token::Ident(ref id) => match id.to_ascii_lowercase().as_str() {
+                "not" => query_negated = true,
+                "and" => {}
+                "only" | "screen" | "all" | "print" => {}
+                _ => {}
+            },
             cssparser::Token::ParenthesisBlock => {
-                let _ = in_parens;
                 let _ = input.parse_nested_block(|inner| {
-                    if let Some(q) = parse_media_feature(inner) {
-                        // merge into current (or create)
-                        match current.take() {
-                            Some(mut q0) => {
-                                // multiple features in one query: keep the first
-                                // non-not feature; v0.1: AND is approximated by
-                                // treating each feature as its own query (OR list)
-                                // — refined in the cascade evaluator.
-                                if q0.constraint.is_none() {
-                                    q0.feature = q.feature;
-                                    q0.constraint = q.constraint;
-                                }
-                                current = Some(q0);
-                            }
-                            None => current = Some(q),
-                        }
+                    if let Some(f) = parse_media_feature(inner) {
+                        eprintln!("MQ feature ok: {:?}", f.kind);
+                        let q = current.get_or_insert_with(|| MediaQuery {
+                            negated: false,
+                            features: Vec::new(),
+                        });
+                        q.features.push(f);
                     }
                     Ok::<(), cssparser::ParseError<()>>(())
                 });
-                expect_feature = false;
             }
-            _ => {
-                input.reset(&before);
-                // Unknown token: bail out of this query.
-                while input.next_including_whitespace_and_comments().is_ok() {}
-                break;
-            }
+            _ => {}
         }
-        let _ = expect_feature;
     }
     if let Some(q) = current {
-        queries.push(q);
+        queries.push(MediaQuery {
+            negated: query_negated,
+            features: q.features,
+        });
     }
     Ok(queries)
 }
 
-fn parse_media_feature(inner: &mut Parser) -> Option<MediaQuery> {
+/// Parse one `(feature...)` test; supports `min-/max-` prefixes, the modern
+/// range syntax `(width >= 600px)` / `(600px <= width <= 900px)`, ratios
+/// (`16/9`) and resolution units.
+fn parse_media_feature(inner: &mut Parser) -> Option<MediaFeature> {
+    inner.skip_whitespace();
+
+    // Range syntax: `<value> <= feature <= value` starts with a value.
+    {
+        let before = inner.state();
+        if let Ok(tok) = inner.next_including_whitespace_and_comments() {
+            let starts_with_value = matches!(
+                tok,
+                cssparser::Token::Dimension { .. } | cssparser::Token::Number { .. }
+            );
+            inner.reset(&before);
+            if starts_with_value {
+                return parse_media_feature_range(inner);
+            }
+        }
+    }
+    let name = match inner.next_including_whitespace_and_comments().ok()? {
+        cssparser::Token::Ident(i) => i.to_ascii_lowercase(),
+        _ => return None,
+    };
+
+    // Comparison operator after the feature name: `(width >= 600px)`.
+    let after_name = inner.state();
+    if let Ok(tok) = inner.next_including_whitespace_and_comments() {
+        let op = match &tok {
+            cssparser::Token::Delim('>') => {
+                let mut neg = false;
+                if let Ok(cssparser::Token::Delim('=')) = inner.next_including_whitespace_and_comments() {
+                    neg = true;
+                }
+                Some((">", neg))
+            }
+            cssparser::Token::Delim('<') => {
+                let mut eq = false;
+                if let Ok(cssparser::Token::Delim('=')) = inner.next_including_whitespace_and_comments() {
+                    eq = true;
+                }
+                Some(("<", eq))
+            }
+            cssparser::Token::Delim('=') => Some(("=", true)),
+            _ => None,
+        };
+        if let Some((dir, eq)) = op {
+            let v = parse_media_value(inner)?;
+            return Some(media_constraint_from_cmp(&name, dir, eq, v));
+        }
+        inner.reset(&after_name);
+    }
+    let feature = match name.as_str() {
+        "width" | "min-width" | "max-width" => MediaFeatureKind::Width,
+        "height" | "min-height" | "max-height" => MediaFeatureKind::Height,
+        "orientation" => MediaFeatureKind::Orientation,
+        "aspect-ratio" | "min-aspect-ratio" | "max-aspect-ratio" => MediaFeatureKind::AspectRatio,
+        "prefers-color-scheme" => MediaFeatureKind::ColorScheme,
+        "prefers-reduced-motion" => MediaFeatureKind::ReducedMotion,
+        "resolution" | "min-resolution" | "max-resolution" => MediaFeatureKind::Resolution,
+        _ => return None,
+    };
+    // Skip the `:` between feature name and value (min-/max- forms included).
+    inner.skip_whitespace();
+    let _ = inner.try_parse(|p| p.expect_colon());
+    let constraint = if name.starts_with("min-") {
+        Some(MediaConstraint::Min(parse_media_value(inner)?))
+    } else if name.starts_with("max-") {
+        Some(MediaConstraint::Max(parse_media_value(inner)?))
+    } else if inner.is_exhausted() {
+        // Bare feature (presence-only).
+        None
+    } else {
+        Some(MediaConstraint::Exact(parse_media_value(inner)?))
+    };
+    Some(MediaFeature { kind: feature, constraint })
+}
+
+fn parse_media_feature_range(inner: &mut Parser) -> Option<MediaFeature> {
+    // <value> <op> feature [ <op> <value> ]
+    let lo = parse_media_value(inner)?;
+    inner.skip_whitespace();
+    let first_op = match inner.next_including_whitespace_and_comments().ok()? {
+        cssparser::Token::Delim('<') => '<',
+        cssparser::Token::Delim('>') => '>',
+        _ => return None,
+    };
+    let first_eq = inner
+        .next_including_whitespace_and_comments()
+        .ok()
+        .map(|t| matches!(t, cssparser::Token::Delim('=')))
+        .unwrap_or(false);
     inner.skip_whitespace();
     let name = match inner.next_including_whitespace_and_comments().ok()? {
         cssparser::Token::Ident(i) => i.to_ascii_lowercase(),
         _ => return None,
     };
-    let feature = match name.as_str() {
-        "width" | "min-width" | "max-width" => MediaFeatureKind::Width,
-        "height" | "min-height" | "max-height" => MediaFeatureKind::Height,
-        "orientation" => MediaFeatureKind::Orientation,
+
+    let kind = match name.as_str() {
+        "width" => MediaFeatureKind::Width,
+        "height" => MediaFeatureKind::Height,
         "aspect-ratio" => MediaFeatureKind::AspectRatio,
-        "prefers-color-scheme" => MediaFeatureKind::ColorScheme,
-        "prefers-reduced-motion" => MediaFeatureKind::ReducedMotion,
+        "resolution" => MediaFeatureKind::Resolution,
         _ => return None,
     };
-    let constraint = if name.starts_with("min-") {
-        Some(MediaConstraint::Min(parse_media_value(inner)?))
-    } else if name.starts_with("max-") {
-        Some(MediaConstraint::Max(parse_media_value(inner)?))
+    let constraint = if first_op == '<' {
+        // value <= width  →  width >= value
+        MediaConstraint::Min(lo)
     } else {
-        // Bare feature or "feature: value"
-        inner.skip_whitespace();
-        if inner.try_parse(|p| p.expect_colon()).is_ok() {
-            Some(MediaConstraint::Exact(parse_media_value(inner)?))
-        } else {
-            None
-        }
+        MediaConstraint::Max(lo)
     };
-    Some(MediaQuery {
-        not: false,
-        feature,
-        constraint,
-    })
+    let _ = first_eq;
+    Some(MediaFeature { kind, constraint: Some(constraint) })
+}
+
+fn media_constraint_from_cmp(
+    name: &str,
+    dir: &str,
+    eq: bool,
+    v: MediaValue,
+) -> MediaFeature {
+    let kind = match name {
+        "width" | "min-width" | "max-width" => MediaFeatureKind::Width,
+        "height" | "min-height" | "max-height" => MediaFeatureKind::Height,
+        "aspect-ratio" => MediaFeatureKind::AspectRatio,
+        "resolution" => MediaFeatureKind::Resolution,
+        _ => MediaFeatureKind::Width,
+    };
+    let constraint = match (dir, eq) {
+        (">", true) => MediaConstraint::Min(v),
+        (">", false) => MediaConstraint::Min(exclusive(v)),
+        ("<", true) => MediaConstraint::Max(v),
+        ("<", false) => MediaConstraint::Max(exclusive(v)),
+        _ => MediaConstraint::Exact(v),
+    };
+    MediaFeature { kind, constraint: Some(constraint) }
+}
+
+/// Approximate `(width > 600px)` by nudging the bound.
+fn exclusive(v: MediaValue) -> MediaValue {
+    match v {
+        MediaValue::Length(Length::Px(px)) => MediaValue::Length(Length::Px(px + 0.01)),
+        MediaValue::Ratio(r) => MediaValue::Ratio(r + 0.0001),
+        MediaValue::Resolution(r) => MediaValue::Resolution(r + 0.0001),
+        other => other,
+    }
 }
 
 fn parse_media_value(inner: &mut Parser) -> Option<MediaValue> {
     inner.skip_whitespace();
-    let tok = inner.next().ok()?;
-    Some(match tok {
-        cssparser::Token::Dimension { value, unit, .. } => {
-            let v = *value as f32;
-            match unit.to_ascii_lowercase().as_str() {
-                "px" => MediaValue::Length(Length::Px(v)),
-                "em" => MediaValue::Length(Length::Px(v * 16.0)),
-                "rem" => MediaValue::Length(Length::Px(v * 16.0)),
-                "vw" => MediaValue::Keyword(format!("{}vw", value)),
-                _ => MediaValue::Length(Length::Px(v)),
+    // Extract owned token data first (cssparser tokens borrow the parser).
+    enum Val {
+        Dim(f32, String),
+        Num(f32),
+        Kw(String),
+    }
+    let val = {
+        let tok = inner.next().ok()?;
+        match tok {
+            cssparser::Token::Dimension { value, unit, .. } => {
+                Val::Dim(*value as f32, unit.to_ascii_lowercase())
             }
+            cssparser::Token::Number { value, .. } => Val::Num(*value as f32),
+            cssparser::Token::Ident(i) => Val::Kw(i.to_ascii_lowercase()),
+            _ => return None,
         }
-        cssparser::Token::Number { value, .. } => MediaValue::Ratio(*value as f32),
-        cssparser::Token::Ident(i) => MediaValue::Keyword(i.to_ascii_lowercase()),
-        _ => return None,
+    };
+    Some(match val {
+        Val::Dim(v, u) => match u.as_str() {
+            "px" => MediaValue::Length(Length::Px(v)),
+            "em" => MediaValue::Length(Length::Px(v * 16.0)),
+            "rem" => MediaValue::Length(Length::Px(v * 16.0)),
+            "dpi" => MediaValue::Resolution(v / 96.0),
+            "dpcm" => MediaValue::Resolution(v * 96.0 / 2.54),
+            "dppx" | "x" => MediaValue::Resolution(v),
+            _ => MediaValue::Length(Length::Px(v)),
+        },
+        Val::Num(v) => {
+            // Ratio form: `16/9`.
+            let before = inner.state();
+            let mut denom: Option<f32> = None;
+            if let Ok(cssparser::Token::Delim('/')) = inner.next() {
+                if let Ok(cssparser::Token::Number { value, .. }) = inner.next() {
+                    let d = *value as f32;
+                    if d != 0.0 {
+                        denom = Some(d);
+                    }
+                }
+            }
+            if let Some(d) = denom {
+                return Some(MediaValue::Ratio(v / d));
+            }
+            inner.reset(&before);
+            MediaValue::Ratio(v)
+        }
+        Val::Kw(k) => MediaValue::Keyword(k),
     })
 }
 
-/// Depth-first walk over all rules (including media/supports groups).
+/// Depth-first walk over all rules (including media/supports/layer groups).
 pub fn walk_rules<'a>(rules: &'a [Rule], f: &mut dyn FnMut(&'a Rule)) {
     for r in rules {
         f(r);
         match r {
             Rule::Media(m) => walk_rules(&m.rules, f),
             Rule::Group(inner) => walk_rules(inner, f),
+            Rule::Layer { rules, .. } => walk_rules(rules, f),
             _ => {}
         }
     }

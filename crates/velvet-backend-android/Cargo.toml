@@ -1,0 +1,27 @@
+[package]
+name = "velvet-backend-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The Android GUI backend: runs the engine inside a plain `NativeActivity`
+# (android.app.NativeActivity) — zero Java code, zero Gradle. The cdylib
+# exports ANativeActivity_onCreate via android-activity's native-activity
+# feature, which the no-Gradle APK packaging script (`scripts/package-apk.sh`)
+# picks up as `libvelvet_backend_android.so`.
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = { version = "0.6", features = ["native-activity"] }
+# Feature-unified into android-activity's ndk dep so `NativeWindow`
+# implements the raw-window-handle 0.6 traits for wgpu surface creation.
+ndk = { version = "0.9", default-features = false, features = ["rwh_06"] }
+raw-window-handle = "0.6"
+log = "0.4"
+peniko = "0.6.1"
+pollster = "1.0.3"
+velvet-core = { version = "0.1.0", path = "../velvet-core" }
+vello = "0.12.1"
+wgpu = "30.0.2"
