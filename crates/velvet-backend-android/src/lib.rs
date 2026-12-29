@@ -21,24 +21,38 @@
 //! rasterizes through compute shaders, so frames go into an intermediate
 //! storage-bound texture and are then blitted onto the surface (swapchain
 //! images can't take a storage binding on most devices — see `create_target`).
+//! The engine is authored in CSS px (`set_viewport` takes CSS px, input is
+//! converted from window px); the CSS-px scene is scaled by the device DPR
+//! into the device-sized target each frame.
+//!
+//! # Startup
+//!
+//! GPU setup is two phases so the app is visibly alive within a few hundred
+//! ms: adapter/device/surface first (a solid placeholder frame is presented
+//! immediately), then the vello renderer — whose driver-compiled compute
+//! pipelines dominate launch time — built afterwards, seeded from a
+//! **persisted driver pipeline cache** (Android GPUs don't cache compiled
+//! pipelines across process runs; `wgpu::util::pipeline_cache_key`-named
+//! file in internal storage, written atomically after each build).
 //!
 //! # GPU backend selection
 //!
-//! Backends are probed (adapter requested) up front and tried **Vulkan
-//! first, GLES second** on Android — measured on a Helio G80 / Mali-G52
-//! (Galaxy A22 4G): the DVK Vulkan driver creates every vello pipeline
-//! fine, while the GLES driver fails compute-pipeline creation for several
-//! vello stages (naga's ESSL output is rejected), leaving "invalid"
-//! pipelines whose dispatches fail validation forever. Note both backends
-//! report the same Mali adapter on such devices, so name-based ordering
-//! can't tell them apart. `WGPU_BACKEND=vulkan|gl|all` overrides the order
-//! (handy with `adb shell`). A backend that fails device/renderer creation,
-//! loses the device, keeps failing to present, panics repeatedly inside a
-//! frame, or logs uncaptured errors on consecutive frames is skipped in
-//! favor of the next one; the process never aborts on GPU errors — failures
-//! surface in logcat and via a Toast, and the app stays alive. Frames run
-//! under a panic guard: a panicking frame is contained, the surface
-//! reconfigured, and sustained panics trigger the backend fallback.
+//! Backends are probed lazily — **Vulkan first, GLES only if Vulkan setup
+//! fails** (requesting a second adapter at launch costs several hundred ms
+//! on some drivers). Measured on a Helio G80 / Mali-G52 (Galaxy A22 4G): the
+//! DVK Vulkan driver creates every vello pipeline fine, while the GLES
+//! driver fails compute-pipeline creation for several vello stages (naga's
+//! ESSL output is rejected), leaving "invalid" pipelines whose dispatches
+//! fail validation forever. Note both backends report the same Mali adapter
+//! on such devices, so name-based ordering can't tell them apart.
+//! `WGPU_BACKEND=vulkan|gl|all` overrides the order (handy with `adb
+//! shell`). A backend that fails device/renderer creation, loses the device,
+//! keeps failing to present, panics repeatedly inside a frame, or logs
+//! uncaptured errors on consecutive frames is skipped in favor of the next
+//! one; the process never aborts on GPU errors — failures surface in logcat
+//! and via a Toast, and the app stays alive. Frames run under a panic guard:
+//! a panicking frame is contained, the surface reconfigured, and sustained
+//! panics trigger the backend fallback.
 
 #[cfg(target_os = "android")]
 mod android {
@@ -139,14 +153,15 @@ mod android {
         }
     }
 
-    /// (Re)load the current page into the document at the given viewport.
+    /// (Re)load the current page into the document at the given viewport
+    /// (CSS px; the engine's scene unit — see `set_viewport`).
     fn load_page(
         app: &AndroidApp,
         doc: &mut Document,
         page: &Page,
         gpu_info: &str,
-        w: u32,
-        h: u32,
+        w: f32,
+        h: f32,
         dpr: f32,
     ) {
         let Some((mut html, dark)) = page_html(app, page) else {
@@ -157,7 +172,7 @@ mod android {
             html = html.replace("__GPU_INFO__", gpu_info);
         }
         doc.set_theme(dark);
-        doc.set_viewport(w as f32, h as f32, dpr);
+        doc.set_viewport(w, h, dpr);
         doc.set_html(&html);
         doc.tick(0.0);
     }
@@ -398,7 +413,11 @@ mod android {
         device: wgpu::Device,
         queue: wgpu::Queue,
         surface: wgpu::Surface<'static>,
-        renderer: vello::Renderer,
+        /// Vello renderer, built as a second setup phase (`build_renderer`):
+        /// compiling vello's pipelines is the single largest chunk of launch
+        /// time on Android GPUs, so a solid placeholder frame is presented
+        /// first and the renderer is compiled after it.
+        renderer: Option<vello::Renderer>,
         blitter: wgpu::util::TextureBlitter,
         format: wgpu::TextureFormat,
         size: (u32, u32),
@@ -408,6 +427,9 @@ mod android {
         target_view: wgpu::TextureView,
         /// Adapter/backend string, surfaced on the launcher page.
         adapter_info: String,
+        /// `wgpu::util::pipeline_cache_key` of the adapter (Vulkan only):
+        /// names the persisted driver pipeline cache file.
+        cache_key: Option<String>,
         /// Set by wgpu's uncaptured-error handler when the device dies (e.g.
         /// a Mali Vulkan driver killing its context); triggers a full GPU
         /// reinitialization, possibly on another backend.
@@ -474,20 +496,56 @@ mod android {
         info: String,
     }
 
-    /// Probe every compiled-in backend. Adapters that fail to enumerate are
-    /// kept with `adapter: None` and skipped when creating the GPU context.
-    fn build_probes() -> Vec<BackendProbe> {
-        let env_override = std::env::var("WGPU_BACKEND")
-            .ok()
-            .map(|b| b.to_ascii_lowercase());
+    /// Probe one backend: a wgpu Instance configured for it plus its
+    /// requested adapter (both reusable across surface lifecycles). Adapters
+    /// that fail to enumerate are kept with `adapter: None` and skipped when
+    /// creating the GPU context.
+    fn build_probe(backend: wgpu::Backends, label: &'static str) -> BackendProbe {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = backend;
+        let instance = wgpu::Instance::new(desc);
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .ok();
+        let mut info = "unavailable".to_string();
+        if let Some(a) = &adapter {
+            let i = a.get_info();
+            info = format!("{} ({:?})", i.name, i.backend);
+        }
+        log::info!("velvet backend probe [{label}]: {info}");
+        BackendProbe {
+            label,
+            instance,
+            adapter,
+            info,
+        }
+    }
 
-        let mut probes = Vec::new();
-        for (backend, label) in [
-            (wgpu::Backends::VULKAN, "Vulkan"),
-            (wgpu::Backends::GL, "OpenGL ES"),
-        ] {
-            if let Some(o) = &env_override {
-                let want = match o.as_str() {
+    /// Probe order: Vulkan first, GLES second. Vulkan is built eagerly, but
+    /// the GLES probe is deferred (`next_probe`) — requesting a second
+    /// adapter at launch costs several hundred ms on some drivers and GLES is
+    /// only ever needed when Vulkan setup fails outright. Measured on a Helio
+    /// G80 / Mali-G52 (Galaxy A22): the DVK Vulkan driver creates every vello
+    /// pipeline fine, while the GLES driver fails compute-pipeline creation
+    /// for several vello stages (naga's ESSL output is rejected) — those
+    /// pipelines come back "invalid" and every dispatch fails validation.
+    const PROBE_ORDER: [(wgpu::Backends, &'static str); 2] = [
+        (wgpu::Backends::VULKAN, "Vulkan"),
+        (wgpu::Backends::GL, "OpenGL ES"),
+    ];
+
+    /// Build the next probe at or after `from_ix`, honoring the
+    /// `WGPU_BACKEND` override. Returns None when no backend in the probe
+    /// order remains (past the list, or filtered out by the override).
+    fn next_probe(from_ix: usize, env_override: Option<&str>) -> Option<BackendProbe> {
+        for ix in from_ix..PROBE_ORDER.len() {
+            let (backend, label) = PROBE_ORDER[ix];
+            if let Some(o) = env_override {
+                let want = match o {
                     "vulkan" => wgpu::Backends::VULKAN,
                     "gl" | "gles" | "opengl" | "opengles" => wgpu::Backends::GL,
                     _ => wgpu::Backends::all(),
@@ -496,39 +554,9 @@ mod android {
                     continue;
                 }
             }
-            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-            desc.backends = backend;
-            let instance = wgpu::Instance::new(desc);
-            let adapter =
-                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                    apply_limit_buckets: false,
-                }))
-                .ok();
-            let mut info = "unavailable".to_string();
-            if let Some(a) = &adapter {
-                let i = a.get_info();
-                info = format!("{} ({:?})", i.name, i.backend);
-            }
-            log::info!("velvet backend probe [{label}]: {info}");
-            probes.push(BackendProbe {
-                label,
-                instance,
-                adapter,
-                info,
-            });
+            return Some(build_probe(backend, label));
         }
-
-        // Vulkan first on Android (probes are built [Vulkan, GLES]). Measured
-        // on a Helio G80 / Mali-G52 (Galaxy A22): the DVK Vulkan driver
-        // creates every vello pipeline fine, while the GLES driver fails
-        // compute-pipeline creation for several vello stages (naga's ESSL
-        // output is rejected) — those pipelines come back "invalid" and
-        // every dispatch fails validation. GLES stays probed as the fallback
-        // for devices where Vulkan setup fails outright.
-        probes
+        None
     }
 
     /// Request a device with limits clamped to what the adapter actually
@@ -617,32 +645,21 @@ mod android {
             })
             .ok_or_else(|| "no non-sRGB 8-bit surface format offered".to_string())?;
         let size = (win_w.max(1), win_h.max(1));
-        let renderer = vello::Renderer::new(
-            &device,
-            vello::RendererOptions {
-                use_cpu: false,
-                // The engine only ever paints with `AaConfig::Area`; building
-                // the MSAA pipeline variants would add several seconds of
-                // driver shader compilation to startup on Android GPUs.
-                antialiasing_support: vello::AaSupport::area_only(),
-                num_init_threads: None,
-                pipeline_cache: None,
-            },
-        )
-        .map_err(|e| e.to_string())?;
         let (target, target_view) = create_target(&device, size);
         let blitter = wgpu::util::TextureBlitter::new(&device, format);
+        let cache_key = wgpu::util::pipeline_cache_key(&adapter.get_info());
         let gfx = Gfx {
             device,
             queue,
             surface,
-            renderer,
+            renderer: None,
             blitter,
             format,
             size,
             target,
             target_view,
             adapter_info: probe.info.clone(),
+            cache_key,
             device_lost,
             gpu_errors,
         };
@@ -654,7 +671,143 @@ mod android {
         // (resize / outdated-surface recovery) can never run before a first
         // frame exists, so this was the actual launch crash all along.
         configure(&gfx);
+        // Present a solid frame immediately: the vello renderer (the biggest
+        // chunk of launch time — dozens of compute pipelines compiled by the
+        // driver) is built afterwards in `build_renderer`, and until then the
+        // app would otherwise sit on a black surface for seconds. Best-effort:
+        // a hiccup here just delays the placeholder.
+        present_placeholder(&gfx);
         Ok(gfx)
+    }
+
+    /// Present one solid dark frame (a 1x1 texture stretched over the
+    /// surface) so the app shows content before vello's pipelines exist.
+    fn present_placeholder(gfx: &Gfx) {
+        let device = &gfx.device;
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("velvet-placeholder"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // Dark violet, matches the demo pages' background tone.
+        gfx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0x14, 0x11, 0x1e, 0xff],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let t = match gfx.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => t,
+            _ => return,
+        };
+        let surface_view = t
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        gfx.blitter.copy(device, &mut encoder, &view, &surface_view);
+        gfx.queue.submit([encoder.finish()]);
+        gfx.queue.present(t);
+    }
+
+    /// Build the vello renderer (second GPU setup phase). Reuses the
+    /// persisted driver pipeline cache when one exists for this adapter —
+    /// on Android the GPU driver does not cache compiled pipelines between
+    /// runs, so this turns multi-second repeat launches into fast ones.
+    fn build_renderer(gfx: &mut Gfx, app: &AndroidApp) -> Result<(), String> {
+        let cache = gfx.cache_key.as_deref().and_then(|key| {
+            let cache = load_pipeline_cache(app, &gfx.device, key)?;
+            log::info!("velvet: loaded persisted GPU pipeline cache '{key}'");
+            Some(cache)
+        });
+        let started = Instant::now();
+        let renderer = vello::Renderer::new(
+            &gfx.device,
+            vello::RendererOptions {
+                use_cpu: false,
+                // The engine only ever paints with `AaConfig::Area`; building
+                // the MSAA pipeline variants would add several seconds of
+                // driver shader compilation to startup on Android GPUs.
+                antialiasing_support: vello::AaSupport::area_only(),
+                num_init_threads: None,
+                pipeline_cache: cache.clone(),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        log::info!(
+            "velvet: vello renderer ready in {:.2}s",
+            started.elapsed().as_secs_f64()
+        );
+        gfx.renderer = Some(renderer);
+        // Persist the (possibly fresh) cache for the next launch.
+        if let (Some(key), Some(cache)) = (&gfx.cache_key, &cache) {
+            save_pipeline_cache(app, key, cache);
+        }
+        Ok(())
+    }
+
+    /// Load the persisted driver pipeline cache for `key`, if any.
+    ///
+    /// # Safety (contract of `Device::create_pipeline_cache`)
+    /// The data fed here was produced by `PipelineCache::get_data` of the
+    /// same wgpu version and written by `save_pipeline_cache` only.
+    fn load_pipeline_cache(
+        app: &AndroidApp,
+        device: &wgpu::Device,
+        key: &str,
+    ) -> Option<wgpu::PipelineCache> {
+        let dir = app.internal_data_path()?;
+        let data = std::fs::read(dir.join(format!("{key}.bin"))).ok()?;
+        // An invalid blob falls back to a fresh cache (`fallback: true`).
+        Some(unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("velvet-pipeline-cache"),
+                data: Some(&data),
+                fallback: true,
+            })
+        })
+    }
+
+    /// Persist the driver pipeline cache atomically (tmp file + rename).
+    fn save_pipeline_cache(app: &AndroidApp, key: &str, cache: &wgpu::PipelineCache) {
+        let Some(data) = cache.get_data() else {
+            return;
+        };
+        let Some(dir) = app.internal_data_path() else {
+            return;
+        };
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let tmp = dir.join(format!("{key}.tmp"));
+        let dst = dir.join(format!("{key}.bin"));
+        if std::fs::write(&tmp, data).is_ok() {
+            let _ = std::fs::rename(&tmp, &dst);
+        }
     }
 
     fn configure(gfx: &Gfx) {
@@ -721,11 +874,21 @@ mod android {
         let mut doc: Option<Document> = None;
         let mut gfx: Option<Gfx> = None;
         let mut dpr = 1.0f32;
+        // CSS-px scene + a device-scaled copy: the engine renders in CSS px
+        // (`set_viewport` takes CSS px) and the scene is scaled by the DPR
+        // into the device-sized target here.
         let mut scene = vello::Scene::new();
+        let mut scaled_scene = vello::Scene::new();
         let start = Instant::now();
         let mut need_setup = true;
-        let mut probes: Option<Vec<BackendProbe>> = None;
+        // Probes are built lazily (Vulkan first; GLES only when Vulkan setup
+        // fails) — requesting both adapters at launch costs several hundred
+        // ms on some drivers.
+        let mut probes: Vec<BackendProbe> = Vec::new();
         let mut probe_ix = 0usize;
+        let wgpu_override = std::env::var("WGPU_BACKEND")
+            .ok()
+            .map(|b| b.to_ascii_lowercase());
         let mut setup_attempts = 0u32;
         let mut setup_gave_up = false;
         let mut setup_backoff_ms = 16u64;
@@ -757,7 +920,7 @@ mod android {
                     setup_attempts = 0;
                     setup_gave_up = false;
                     setup_backoff_ms = 16;
-                    probes = None;
+                    probes.clear();
                     probe_ix = 0;
                 }
                 PollEvent::Main(MainEvent::WindowResized { .. })
@@ -767,7 +930,7 @@ mod android {
                             resize_gfx(g, w.width().max(1) as u32, w.height().max(1) as u32);
                         }
                         if let Some(doc) = doc.as_mut() {
-                            doc.set_viewport(g.size.0 as f32, g.size.1 as f32, dpr);
+                            doc.set_viewport(g.size.0 as f32 / dpr, g.size.1 as f32 / dpr, dpr);
                         }
                     }
                 }
@@ -829,30 +992,35 @@ mod android {
                         .as_ref()
                         .map(|g| g.adapter_info.clone())
                         .unwrap_or_default();
-                    load_page(&app, doc, &page, &info, g.size.0, g.size.1, dpr);
+                    load_page(
+                        &app,
+                        doc,
+                        &page,
+                        &info,
+                        g.size.0 as f32 / dpr,
+                        g.size.1 as f32 / dpr,
+                        dpr,
+                    );
                 }
             }
 
             // Lazily create GPU + document once a native window exists.
             if need_setup && !setup_gave_up {
                 if let Some(window) = app.native_window() {
-                    if probes.is_none() {
-                        let list = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            build_probes()
-                        }))
-                        .unwrap_or_default();
-                        probe_ix = 0;
-                        setup_attempts = 0;
-                        if list.is_empty() {
-                            setup_gave_up = true;
-                            log::error!("velvet: no GPU backend probed; staying alive but black");
-                            show_toast(&app, "velvet: no GPU backend available".into());
-                            continue;
-                        }
-                        probes = Some(list);
+                    // Build the probe for the current index on demand (Vulkan
+                    // first; GLES is only probed when Vulkan setup fails).
+                    while probes.len() <= probe_ix {
+                        let Some(p) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                next_probe(probes.len(), wgpu_override.as_deref())
+                            }))
+                            .unwrap_or(None)
+                        else {
+                            break;
+                        };
+                        probes.push(p);
                     }
-                    let list = probes.as_ref().expect("probes set above");
-                    if probe_ix >= list.len() {
+                    if probe_ix >= probes.len() {
                         setup_gave_up = true;
                         log::error!(
                             "velvet: every GPU backend failed setup; staying alive but black"
@@ -860,7 +1028,7 @@ mod android {
                         show_toast(&app, "velvet: GPU setup failed on all backends".into());
                         continue;
                     }
-                    let probe = &list[probe_ix];
+                    let probe = &probes[probe_ix];
                     let (ww, wh) = (window.width().max(1) as u32, window.height().max(1) as u32);
                     let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         create_gfx(probe, &window, ww, wh)
@@ -880,7 +1048,15 @@ mod android {
                                 doc = Some(d);
                             }
                             if let Some(doc) = doc.as_mut() {
-                                load_page(&app, doc, &page, &probe.info, g.size.0, g.size.1, dpr);
+                                load_page(
+                                    &app,
+                                    doc,
+                                    &page,
+                                    &probe.info,
+                                    g.size.0 as f32 / dpr,
+                                    g.size.1 as f32 / dpr,
+                                    dpr,
+                                );
                             }
                             log::info!(
                                 "velvet initialized via {}: {}x{} px, dpr {dpr:.2} — rendering first frame",
@@ -913,16 +1089,16 @@ mod android {
                                 let skipped = probe.label;
                                 probe_ix += 1;
                                 setup_attempts = 0;
-                                if probe_ix < list.len() {
+                                if probe_ix < probes.len() {
                                     log::info!(
                                         "velvet: falling back from {skipped} to {}",
-                                        list[probe_ix].label
+                                        probes[probe_ix].label
                                     );
                                     show_toast(
                                         &app,
                                         format!(
                                             "velvet: {skipped} unavailable, trying {}",
-                                            list[probe_ix].label
+                                            probes[probe_ix].label
                                         ),
                                     );
                                 }
@@ -936,11 +1112,43 @@ mod android {
                 }
             }
 
+            // Second setup phase: compile the vello renderer (its pipelines
+            // dominate launch time; the placeholder frame above already gave
+            // the app visible content). Uses the same bounded retry budget
+            // and falls back to the next backend on sustained failure.
+            if !need_setup && !setup_gave_up {
+                if let Some(g) = gfx.as_mut() {
+                    if g.renderer.is_none() {
+                        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            build_renderer(g, &app)
+                        }))
+                        .unwrap_or_else(|p| Err(format!("panic: {}", panic_msg(&p))));
+                        if let Err(err) = built {
+                            setup_attempts += 1;
+                            log::error!(
+                                "vello renderer creation failed (attempt {setup_attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
+                            );
+                            if setup_attempts >= MAX_SETUP_ATTEMPTS {
+                                probe_ix += 1;
+                                setup_attempts = 0;
+                                gfx = None;
+                                need_setup = true;
+                                continue;
+                            }
+                            std::thread::sleep(Duration::from_millis(setup_backoff_ms));
+                            setup_backoff_ms = (setup_backoff_ms * 2).min(512);
+                        }
+                    }
+                }
+            }
+
             // Input batch → engine pointer events (touch → hover emulation,
-            // drag → scroll, release → clicks).
+            // drag → scroll, release → clicks). Input arrives in window
+            // pixels; the engine works in CSS px — convert by the DPR.
             let mut clicked: Option<&'static str> = None;
             if let Some(doc) = doc.as_mut() {
                 for (action, x, y) in input_batch.drain(..) {
+                    let (x, y) = (x / dpr, y / dpr);
                     match action {
                         MotionAction::Down => {
                             finger_down = true;
@@ -990,7 +1198,15 @@ mod android {
                 page = Page::Demo(demo);
                 if let (Some(doc), Some(g)) = (doc.as_mut(), gfx.as_ref()) {
                     let info = g.adapter_info.clone();
-                    load_page(&app, doc, &page, &info, g.size.0, g.size.1, dpr);
+                    load_page(
+                        &app,
+                        doc,
+                        &page,
+                        &info,
+                        g.size.0 as f32 / dpr,
+                        g.size.1 as f32 / dpr,
+                        dpr,
+                    );
                 }
             }
 
@@ -1004,7 +1220,7 @@ mod android {
                 log::error!("velvet: GPU device lost — reinitializing");
                 gfx = None;
                 need_setup = true;
-                probes = None;
+                probes.clear();
                 probe_ix = 0;
                 setup_attempts = 0;
                 continue;
@@ -1017,30 +1233,44 @@ mod android {
                 // never take the app down — contain it, reconfigure the
                 // surface, and if it keeps happening fall back to the next
                 // backend.
-                let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let needs_repaint = doc.tick(now);
-                    if needs_repaint {
-                        scene.reset();
-                        doc.render(&mut scene);
-                        match g.surface.get_current_texture() {
-                            wgpu::CurrentSurfaceTexture::Success(t)
-                            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                                let surface_view = t
-                                    .texture
-                                    .create_view(&wgpu::TextureViewDescriptor::default());
-                                let params = vello::RenderParams {
-                                    base_color: peniko::Color::from_rgba8(255, 255, 255, 255),
-                                    width: g.size.0.max(1),
-                                    height: g.size.1.max(1),
-                                    antialiasing_method: vello::AaConfig::Area,
-                                };
-                                if let Ok(()) = g.renderer.render_to_texture(
-                                    &g.device,
-                                    &g.queue,
-                                    &scene,
-                                    &g.target_view,
-                                    &params,
-                                ) {
+                let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || -> Result<(), String> {
+                        let needs_repaint = doc.tick(now);
+                        if needs_repaint {
+                            // Vello pipelines may still be compiling (the renderer
+                            // is the second setup phase); the placeholder frame
+                            // carries the screen until then.
+                            let Some(renderer) = g.renderer.as_mut() else {
+                                return Ok(());
+                            };
+                            scene.reset();
+                            doc.render(&mut scene);
+                            // The scene is authored in CSS px; scale it into the
+                            // device-pixel target (see `set_viewport`).
+                            scaled_scene.reset();
+                            scaled_scene
+                                .append(&scene, Some(peniko::kurbo::Affine::scale(dpr as f64)));
+                            match g.surface.get_current_texture() {
+                                wgpu::CurrentSurfaceTexture::Success(t)
+                                | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                                    let surface_view = t
+                                        .texture
+                                        .create_view(&wgpu::TextureViewDescriptor::default());
+                                    let params = vello::RenderParams {
+                                        base_color: peniko::Color::from_rgba8(255, 255, 255, 255),
+                                        width: g.size.0.max(1),
+                                        height: g.size.1.max(1),
+                                        antialiasing_method: vello::AaConfig::Area,
+                                    };
+                                    renderer
+                                        .render_to_texture(
+                                            &g.device,
+                                            &g.queue,
+                                            &scaled_scene,
+                                            &g.target_view,
+                                            &params,
+                                        )
+                                        .map_err(|e| e.to_string())?;
                                     // Blit the rendered frame onto the swapchain
                                     // (separate pass; Vello already submitted its
                                     // compute work to the same queue).
@@ -1065,72 +1295,80 @@ mod android {
                                     }
                                     rendered_frames += 1;
                                     render_failures = 0;
-                                } else {
-                                    // Logged (rate-limited), not immediately
-                                    // fatal: the next frame retries. Sustained
-                                    // failure means this backend is unusable —
-                                    // fall back instead of spinning forever.
-                                    render_failures += 1;
-                                    if render_failures <= 5 || render_failures % 120 == 0 {
-                                        log::error!(
-                                            "vello render_to_texture failed (#{render_failures})"
-                                        );
+                                }
+                                wgpu::CurrentSurfaceTexture::Timeout
+                                | wgpu::CurrentSurfaceTexture::Occluded => {
+                                    std::thread::sleep(Duration::from_millis(16));
+                                }
+                                // Surface desynced from the window (rotation, resize,
+                                // restore, lost): reconfigure at the current window
+                                // size and retry on a later frame. A stale surface can
+                                // also happen without a size change (pause/resume,
+                                // driver reset) — reconfigure even when the size is
+                                // unchanged, or the loop would never recover.
+                                wgpu::CurrentSurfaceTexture::Outdated
+                                | wgpu::CurrentSurfaceTexture::Lost
+                                | wgpu::CurrentSurfaceTexture::Validation => {
+                                    if let Some(w) = app.native_window() {
+                                        let ww = w.width().max(1) as u32;
+                                        let wh = w.height().max(1) as u32;
+                                        if (ww, wh) != g.size {
+                                            resize_gfx(g, ww, wh);
+                                        } else {
+                                            configure(g);
+                                        }
                                     }
-                                    if render_failures >= MAX_RENDER_FAILURES {
-                                        log::error!(
-                                            "velvet: sustained render failures — falling back"
-                                        );
-                                        backend_failed = true;
-                                    }
+                                    std::thread::sleep(Duration::from_millis(16));
                                 }
                             }
-                            wgpu::CurrentSurfaceTexture::Timeout
-                            | wgpu::CurrentSurfaceTexture::Occluded => {
-                                std::thread::sleep(Duration::from_millis(16));
-                            }
-                            // Surface desynced from the window (rotation, resize,
-                            // restore, lost): reconfigure at the current window
-                            // size and retry on a later frame. A stale surface can
-                            // also happen without a size change (pause/resume,
-                            // driver reset) — reconfigure even when the size is
-                            // unchanged, or the loop would never recover.
-                            wgpu::CurrentSurfaceTexture::Outdated
-                            | wgpu::CurrentSurfaceTexture::Lost
-                            | wgpu::CurrentSurfaceTexture::Validation => {
-                                if let Some(w) = app.native_window() {
-                                    let ww = w.width().max(1) as u32;
-                                    let wh = w.height().max(1) as u32;
-                                    if (ww, wh) != g.size {
-                                        resize_gfx(g, ww, wh);
-                                    } else {
-                                        configure(g);
-                                    }
-                                }
-                                std::thread::sleep(Duration::from_millis(16));
+                        }
+                        Ok(())
+                    },
+                ));
+                // Distinguish a contained panic from a failed render: panics
+                // count against the frame-panic budget, render errors against
+                // the render-failure budget. Both fall back to the next
+                // backend when sustained.
+                match frame {
+                    Err(payload) => {
+                        frame_panics += 1;
+                        log::error!(
+                            "velvet: frame panicked (#{frame_panics}/{MAX_FRAME_PANICS}): {} — reconfiguring surface",
+                            panic_msg(&payload)
+                        );
+                        // The surface state is suspect after a mid-frame panic:
+                        // reconfigure (or rebuild at the current window size).
+                        if let Some(w) = app.native_window() {
+                            let ww = w.width().max(1) as u32;
+                            let wh = w.height().max(1) as u32;
+                            if (ww, wh) != g.size {
+                                resize_gfx(g, ww, wh);
+                            } else {
+                                configure(g);
                             }
                         }
-                    }
-                }));
-                if frame.is_err() {
-                    frame_panics += 1;
-                    log::error!(
-                        "velvet: frame panicked (#{frame_panics}/{MAX_FRAME_PANICS}) — reconfiguring surface"
-                    );
-                    // The surface state is suspect after a mid-frame panic:
-                    // reconfigure (or rebuild at the current window size).
-                    if let Some(w) = app.native_window() {
-                        let ww = w.width().max(1) as u32;
-                        let wh = w.height().max(1) as u32;
-                        if (ww, wh) != g.size {
-                            resize_gfx(g, ww, wh);
-                        } else {
-                            configure(g);
+                        if frame_panics >= MAX_FRAME_PANICS {
+                            log::error!("velvet: repeated frame panics — falling back");
+                            backend_failed = true;
                         }
                     }
-                    if frame_panics >= MAX_FRAME_PANICS {
-                        log::error!("velvet: repeated frame panics — falling back");
-                        backend_failed = true;
+                    Ok(Err(render_err)) => {
+                        // Logged (rate-limited), not immediately fatal: the
+                        // next frame retries. Sustained failure means this
+                        // backend is unusable — fall back instead of spinning
+                        // forever.
+                        render_failures += 1;
+                        if render_failures <= 5 || render_failures % 120 == 0 {
+                            log::error!(
+                                "vello render_to_texture failed (#{render_failures}): {render_err}"
+                            );
+                        }
+                        if render_failures >= MAX_RENDER_FAILURES {
+                            log::error!("velvet: sustained render failures — falling back");
+                            backend_failed = true;
+                        }
                     }
+                    Ok(Ok(())) => {}
                 }
                 // Uncaptured-error accounting: some broken backends never
                 // make `render_to_texture` return Err — every dispatch just
