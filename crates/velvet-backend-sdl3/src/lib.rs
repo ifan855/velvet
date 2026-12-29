@@ -31,6 +31,33 @@ impl Default for WindowConfig {
     }
 }
 
+/// Vello's `fine` stage writes its output through a compute shader bound to a
+/// **write-only storage texture** — a usage swapchain images cannot carry on
+/// most devices (bind-group creation fails validation and wgpu panics on the
+/// uncaptured error). So frames are rendered into this intermediate
+/// `Rgba8Unorm` texture (the storage format Vello binds) and blitted onto the
+/// surface — the same pattern vello's own `RenderContext` uses. Vello emits
+/// display-encoded pixels, so the blit must go onto a **non-sRGB** surface or
+/// the store would re-encode them.
+fn create_target(device: &wgpu::Device, size: (u32, u32)) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("velvet-vello-target"),
+        size: wgpu::Extent3d {
+            width: size.0.max(1),
+            height: size.1.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
 /// Run the window loop until the window is closed. Blocks the calling thread.
 pub fn run_window(config: WindowConfig) -> Result<(), String> {
     run_window_with(config, |_| {})
@@ -140,12 +167,20 @@ pub fn run_window_with_events(
     .map_err(|e| e.to_string())?;
 
     let caps = surface.get_capabilities(&adapter);
+    // Non-sRGB 8-bit formats only (see `create_target` for why): the blit
+    // stores Vello's display-encoded pixels verbatim, so an sRGB surface
+    // would double-encode them.
     let format = caps
         .formats
         .iter()
         .copied()
-        .find(|f| f.is_srgb())
-        .unwrap_or(caps.formats[0]);
+        .find(|f| {
+            matches!(
+                f,
+                wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+            )
+        })
+        .ok_or_else(|| "no non-sRGB 8-bit surface format offered".to_string())?;
 
     let mut size = window.size();
     let configure = |surface: &wgpu::Surface, device: &wgpu::Device, size: (u32, u32)| {
@@ -163,6 +198,9 @@ pub fn run_window_with_events(
         surface.configure(device, &config);
     };
     configure(&surface, &device, size);
+
+    let (mut _target, mut target_view) = create_target(&device, size);
+    let blitter = wgpu::util::TextureBlitter::new(&device, format);
 
     let mut renderer = vello::Renderer::new(
         &device,
@@ -197,6 +235,7 @@ pub fn run_window_with_events(
                         let _ = (w, h);
                         doc.set_viewport(size.0 as f32, size.1 as f32, dpr);
                         configure(&surface, &device, size);
+                        (_target, target_view) = create_target(&device, size);
                     }
                 }
                 sdl3::event::Event::MouseMotion { x, y, .. } => {
@@ -273,8 +312,15 @@ pub fn run_window_with_events(
                 antialiasing_method: vello::AaConfig::Area,
             };
             renderer
-                .render_to_texture(&device, &queue, &scene, &view, &frame)
+                .render_to_texture(&device, &queue, &scene, &target_view, &frame)
                 .map_err(|e| e.to_string())?;
+            // Blit the rendered frame onto the swapchain (separate pass;
+            // Vello already submitted its compute work to the same queue).
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("velvet-blit"),
+            });
+            blitter.copy(&device, &mut encoder, &target_view, &view);
+            queue.submit([encoder.finish()]);
             queue.present(surface_tex);
             last_frame = now;
         }

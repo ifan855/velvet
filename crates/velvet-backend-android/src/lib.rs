@@ -5,9 +5,12 @@
 //!
 //! Frame loop: android-activity's `poll_events` pumps lifecycle + input;
 //! each idle frame renders the engine through wgpu (Vulkan, GLES fallback)
-//! onto the `ANativeWindow`. Touch input maps to pointer_down/up/move; taps
-//! emulate hover like mobile Chrome. Demo content (HTML + fonts) loads from
-//! APK assets via the NDK AssetManager.
+//! onto the `ANativeWindow`. Vello rasterizes through compute shaders, so
+//! frames go into an intermediate storage-bound texture and are then blitted
+//! onto the surface (swapchain images can't take a storage binding on most
+//! devices — see `create_target`). Touch input maps to pointer_down/up/move;
+//! taps emulate hover like mobile Chrome. Demo content (HTML + fonts) loads
+//! from APK assets via the NDK AssetManager.
 
 #[cfg(target_os = "android")]
 mod android {
@@ -61,8 +64,58 @@ mod android {
         queue: wgpu::Queue,
         surface: wgpu::Surface<'static>,
         renderer: vello::Renderer,
+        blitter: wgpu::util::TextureBlitter,
         format: wgpu::TextureFormat,
         size: (u32, u32),
+        /// Intermediate texture Vello rasterizes into; blitted onto the
+        /// surface each frame (see `create_target`).
+        target: wgpu::Texture,
+        target_view: wgpu::TextureView,
+    }
+
+    /// Vello's `fine` stage writes its output through a compute shader bound
+    /// to a **write-only storage texture** — a usage swapchain images cannot
+    /// carry on most devices (Android drivers rarely expose
+    /// `VK_IMAGE_USAGE_STORAGE` on swapchain images, and bind-group creation
+    /// fails validation, panicking via wgpu's uncaptured-error path). So we
+    /// render into this intermediate `Rgba8Unorm` texture (the storage format
+    /// Vello binds) and blit it onto the surface — the same pattern vello's
+    /// own `RenderContext` uses. Vello emits display-encoded pixels, so the
+    /// blit must go onto a **non-sRGB** surface or the store would re-encode
+    /// them.
+    fn create_target(
+        device: &wgpu::Device,
+        size: (u32, u32),
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("velvet-vello-target"),
+            size: wgpu::Extent3d {
+                width: size.0.max(1),
+                height: size.1.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        (texture, view)
+    }
+
+    /// Apply a new window size: recreate the intermediate target and
+    /// reconfigure the surface.
+    fn resize_gfx(g: &mut Gfx, w: u32, h: u32) {
+        let size = (w.max(1), h.max(1));
+        if size != g.size {
+            g.size = size;
+            let (target, target_view) = create_target(&g.device, size);
+            g.target = target;
+            g.target_view = target_view;
+            configure(g);
+        }
     }
 
     fn create_gfx<W: HasWindowHandle>(window: &W, win_w: u32, win_h: u32) -> Result<Gfx, String> {
@@ -94,12 +147,20 @@ mod android {
         }))
         .map_err(|e| e.to_string())?;
         let caps = surface.get_capabilities(&adapter);
+        // Non-sRGB 8-bit formats only (see `create_target` for why): the blit
+        // stores Vello's display-encoded pixels verbatim, so an sRGB surface
+        // would double-encode them.
         let format = caps
             .formats
             .iter()
             .copied()
-            .find(|f| f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .find(|f| {
+                matches!(
+                    f,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                )
+            })
+            .ok_or_else(|| "no non-sRGB 8-bit surface format offered".to_string())?;
         let size = (win_w.max(1), win_h.max(1));
         let renderer = vello::Renderer::new(
             &device,
@@ -111,13 +172,18 @@ mod android {
             },
         )
         .map_err(|e| e.to_string())?;
+        let (target, target_view) = create_target(&device, size);
+        let blitter = wgpu::util::TextureBlitter::new(&device, format);
         Ok(Gfx {
             device,
             queue,
             surface,
             renderer,
+            blitter,
             format,
             size,
+            target,
+            target_view,
         })
     }
 
@@ -143,6 +209,8 @@ mod android {
         let mut scene = vello::Scene::new();
         let start = std::time::Instant::now();
         let mut need_setup = true;
+        let mut setup_failures = 0u32;
+        let mut destroyed = false;
 
         loop {
             // Frame pump: poll lifecycle/input with a small timeout; render
@@ -154,11 +222,9 @@ mod android {
                 }
                 PollEvent::Main(MainEvent::WindowResized { .. })
                 | PollEvent::Main(MainEvent::RedrawNeeded { .. }) => {
-                    if let (Some(g), Some(w)) = (gfx.as_mut(), app.native_window()) {
-                        let nw = (w.width().max(1) as u32, w.height().max(1) as u32);
-                        if nw != g.size {
-                            g.size = nw;
-                            configure(g);
+                    if let Some(g) = gfx.as_mut() {
+                        if let Some(w) = app.native_window() {
+                            resize_gfx(g, w.width().max(1) as u32, w.height().max(1) as u32);
                         }
                         if let Some(doc) = doc.as_mut() {
                             doc.set_viewport(g.size.0 as f32, g.size.1 as f32, dpr);
@@ -167,6 +233,12 @@ mod android {
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                     gfx = None;
+                }
+                PollEvent::Main(MainEvent::Destroy) => {
+                    // The Activity is going away; android_main must return so
+                    // the process can shut down cleanly (a later Activity
+                    // instance gets a fresh android_main call).
+                    destroyed = true;
                 }
                 PollEvent::Main(MainEvent::InputAvailable) => {
                     let mut iter = match app.input_events_iter() {
@@ -196,27 +268,40 @@ mod android {
                 }
                 _ => {}
             });
+            if destroyed {
+                break;
+            }
 
             // Lazily create GPU + document once a native window exists.
             if need_setup {
                 if let Some(window) = app.native_window() {
                     let (ww, wh) = (window.width().max(1) as u32, window.height().max(1) as u32);
-                    if let Ok(g) = create_gfx(&window, ww, wh) {
-                        dpr = app
-                            .config()
-                            .density()
-                            .map(|d| d as f32 / 160.0)
-                            .unwrap_or(1.0)
-                            .max(1.0);
-                        let mut d = Document::new();
-                        setup_document(&app, &mut d, dpr, g.size.0, g.size.1);
-                        doc = Some(d);
-                        gfx = Some(g);
-                        need_setup = false;
-                    } else {
-                        // Adapter not ready yet: retry next frame.
-                        std::thread::sleep(Duration::from_millis(16));
-                        continue;
+                    match create_gfx(&window, ww, wh) {
+                        Ok(g) => {
+                            dpr = app
+                                .config()
+                                .density()
+                                .map(|d| d as f32 / 160.0)
+                                .unwrap_or(1.0)
+                                .max(1.0);
+                            let mut d = Document::new();
+                            setup_document(&app, &mut d, dpr, g.size.0, g.size.1);
+                            doc = Some(d);
+                            gfx = Some(g);
+                            need_setup = false;
+                            setup_failures = 0;
+                        }
+                        Err(err) => {
+                            // Usually transient (adapter/GPU not ready yet):
+                            // retry next frame, but surface failures in
+                            // logcat so permanent breakage is diagnosable.
+                            setup_failures += 1;
+                            if setup_failures == 1 || setup_failures % 120 == 0 {
+                                log::error!("GPU init failed (attempt {setup_failures}): {err}");
+                            }
+                            std::thread::sleep(Duration::from_millis(16));
+                            continue;
+                        }
                     }
                 }
             }
@@ -251,7 +336,7 @@ mod android {
                     match g.surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(t)
                         | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                            let view = t
+                            let surface_view = t
                                 .texture
                                 .create_view(&wgpu::TextureViewDescriptor::default());
                             let params = vello::RenderParams {
@@ -261,13 +346,46 @@ mod android {
                                 antialiasing_method: vello::AaConfig::Area,
                             };
                             if g.renderer
-                                .render_to_texture(&g.device, &g.queue, &scene, &view, &params)
+                                .render_to_texture(
+                                    &g.device,
+                                    &g.queue,
+                                    &scene,
+                                    &g.target_view,
+                                    &params,
+                                )
                                 .is_ok()
                             {
+                                // Blit the rendered frame onto the swapchain
+                                // (separate pass; Vello already submitted its
+                                // compute work to the same queue).
+                                let mut encoder = g.device.create_command_encoder(
+                                    &wgpu::CommandEncoderDescriptor {
+                                        label: Some("velvet-blit"),
+                                    },
+                                );
+                                g.blitter.copy(
+                                    &g.device,
+                                    &mut encoder,
+                                    &g.target_view,
+                                    &surface_view,
+                                );
+                                g.queue.submit([encoder.finish()]);
                                 g.queue.present(t);
                             }
                         }
-                        _ => {
+                        wgpu::CurrentSurfaceTexture::Timeout
+                        | wgpu::CurrentSurfaceTexture::Occluded => {
+                            std::thread::sleep(Duration::from_millis(16));
+                        }
+                        // Surface desynced from the window (rotation, resize,
+                        // restore, lost): reconfigure at the current window
+                        // size and retry on a later frame.
+                        wgpu::CurrentSurfaceTexture::Outdated
+                        | wgpu::CurrentSurfaceTexture::Lost
+                        | wgpu::CurrentSurfaceTexture::Validation => {
+                            if let Some(w) = app.native_window() {
+                                resize_gfx(g, w.width().max(1) as u32, w.height().max(1) as u32);
+                            }
                             std::thread::sleep(Duration::from_millis(16));
                         }
                     }
@@ -285,7 +403,14 @@ use android_activity::AndroidApp;
 #[cfg(target_os = "android")]
 #[no_mangle]
 fn android_main(app: AndroidApp) {
-    // Route log through android logcat when available; plain stderr fallback.
+    // Route `log` through logcat so lifecycle/GPU failures are visible with
+    // `adb logcat` (stderr from a NativeActivity disappears silently).
+    // Idempotent: safe to call again if a new Activity re-enters android_main.
+    android_logger::init_once(
+        android_logger::Config::default()
+            .with_max_level(log::LevelFilter::Info)
+            .with_tag("velvet"),
+    );
     android::run(app);
 }
 
