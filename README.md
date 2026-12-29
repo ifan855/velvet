@@ -69,8 +69,24 @@ CI publishes `velvet-android-arm64` (the SDL3 `.so` for embedders),
 `velvet-demo-apk` (an installable, testable GUI APK), and
 `velvet-linux-x86_64` (the `velvet-demo` binary + SDL3 `.so` + bundled
 assets, built against a vendored SDL3) on every push.
-Touch input maps to pointer events with mobile-style tap-hover emulation; demo
-content and fonts load from APK assets via the NDK AssetManager.
+Touch input maps to pointer events with mobile-style tap-hover emulation;
+dragging scrolls; demo content and fonts load from APK assets via the NDK
+AssetManager.
+
+The app opens on an engine-rendered **launcher page** listing the bundled
+demos (Hero / Cards / Controls); Back returns to the launcher. `.html` files
+can be opened into the app from any file manager — the manifest registers
+`VIEW`/`SEND` handlers for `text/html`, so "Open with velvet" or Share →
+velvet loads the document (the `content://` URI is read through the platform
+ContentResolver over JNI; still zero Java code).
+
+On the GPU side the backend probes adapters and picks a backend per device:
+Mali GPUs (incl. MediaTek's Arm parts) start on **GLES** — their Vulkan
+drivers are known to crash on compute-heavy pipelines like vello's — while
+other devices try Vulkan first, falling back to GLES. A backend that fails
+device creation, loses its device mid-run, or keeps failing to present is
+skipped automatically; failures surface in logcat (`adb logcat -s velvet`)
+and as Toasts. `WGPU_BACKEND=vulkan|gl|all` overrides the order.
 
 ## What's implemented (v0.2)
 

@@ -3,37 +3,67 @@
 //! packaged by `scripts/package-apk.sh` (aapt2 + zipalign + apksigner) from
 //! this cdylib plus the bundled assets.
 //!
-//! Frame loop: android-activity's `poll_events` pumps lifecycle + input;
-//! each idle frame renders the engine through wgpu (Vulkan, GLES fallback)
-//! onto the `ANativeWindow`. Vello rasterizes through compute shaders, so
-//! frames go into an intermediate storage-bound texture and are then blitted
-//! onto the surface (swapchain images can't take a storage binding on most
-//! devices — see `create_target`). GPU setup is bounded and logged: device
-//! limits are clamped to what the adapter reports (many Android GPUs expose
-//! 4096 texture dimensions while wgpu's defaults request 8192), failed
-//! attempts back off instead of hammering the driver, wgpu validation errors
-//! go to logcat instead of aborting the process, and vello builds only the
-//! Area AA pipelines the engine uses. Touch input maps to pointer_down/up/move;
-//! taps emulate hover like mobile Chrome. Demo content (HTML + fonts) loads
-//! from APK assets via the NDK AssetManager.
+//! # Launch flow
+//!
+//! The app opens on a launcher page rendered by the engine itself. Tapping a
+//! demo card loads one of the bundled demo pages (`demo/hero.html`,
+//! `demo/cards.html`, `demo/controls.html`). The system Back key returns to
+//! the launcher from a demo. `.html` files can also be opened *into* the app:
+//! the manifest registers VIEW and SEND handlers for `text/html`, so "Open
+//! with velvet" (or Share → velvet) from any file manager loads that document
+//! — the incoming `content://` URI is read through the platform
+//! ContentResolver over JNI, still with zero Java code.
+//!
+//! # Frame loop
+//!
+//! android-activity's `poll_events` pumps lifecycle + input; each idle frame
+//! renders the engine through wgpu onto the `ANativeWindow`. Vello
+//! rasterizes through compute shaders, so frames go into an intermediate
+//! storage-bound texture and are then blitted onto the surface (swapchain
+//! images can't take a storage binding on most devices — see `create_target`).
+//!
+//! # GPU backend selection
+//!
+//! Backends are probed (adapter requested) up front and tried in a
+//! device-aware order. On Mali GPUs (Arm) the GLES driver is the mature path:
+//! the Vulkan (DVK) drivers shipped on MediaTek/Arm parts are known to crash
+//! the process on compute-heavy workloads like vello's, so GLES is preferred
+//! there. Elsewhere Vulkan goes first. `WGPU_BACKEND=vulkan|gl|all` overrides
+//! the order (handy with `adb shell`). A backend that fails device/renderer
+//! creation, loses the device, or keeps failing to present a frame is skipped
+//! in favor of the next one; the process never aborts on GPU errors —
+//! failures surface in logcat and via a Toast, and the app stays alive.
 
 #[cfg(target_os = "android")]
 mod android {
-    use android_activity::input::{InputEvent, MotionAction};
+    use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
     use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+    use jni::objects::{JObject, JString, JValue};
+    use jni::refs::Reference;
+    use jni::{Env, JavaVM};
     use raw_window_handle::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+    use velvet_core::dom::NodeId;
+    use velvet_core::engine::UiEvent;
     use velvet_core::Document;
 
-    /// GPU setup attempts before we stop retrying and wait for the next
-    /// window lifecycle event (InitWindow resets this). Bounded attempts +
-    /// backoff matter: retrying in a tight loop re-creates a VkInstance +
-    /// VkSurface on the ANativeWindow every 16 ms, which churns driver /
-    /// window resources until the process is killed by the platform.
+    /// GPU setup attempts per backend before we move on to the next probe.
+    /// Bounded attempts + backoff matter: retrying in a tight loop re-creates
+    /// a VkInstance + VkSurface on the ANativeWindow every 16 ms, which churns
+    /// driver / window resources until the process is killed by the platform.
     const MAX_SETUP_ATTEMPTS: u32 = 8;
+    /// Consecutive failed frame presentations before we conclude the current
+    /// backend is unusable and fall back to the next one (~0.75 s at 60 Hz).
+    const MAX_RENDER_FAILURES: u32 = 45;
+    /// Finger travel (px) that turns a touch into a scroll drag; a drag
+    /// suppresses the click the finger would otherwise land.
+    const DRAG_SLOP_PX: f32 = 12.0;
 
-    const DEMO_HTML: &str = "demo/hero.html";
+    const LAUNCHER_HTML: &str = "demo/launcher.html";
+    /// Bundled demos selectable from the launcher page (`demo/<name>.html`).
+    const DEMOS: &[&str] = &["hero", "cards", "controls"];
 
     fn load_asset(app: &AndroidApp, path: &str) -> Option<Vec<u8>> {
         let am = app.asset_manager();
@@ -44,8 +74,9 @@ mod android {
         Some(bytes)
     }
 
-    /// Register fonts + demo content from APK assets.
-    fn setup_document(app: &AndroidApp, doc: &mut Document, dpr: f32, w: u32, h: u32) {
+    /// Register fonts + the embedder asset loader from APK assets (once per
+    /// document).
+    fn register_assets(app: &AndroidApp, doc: &mut Document) {
         // Fonts: Inter 400..700 mapped to generic families too.
         for weight in [400usize, 500, 600, 700] {
             let p = format!("fonts/Inter-latin-{}-normal.ttf", weight);
@@ -62,15 +93,266 @@ mod android {
             let rel = src.trim_start_matches("./");
             load_asset(&app_for_loader, rel)
         }));
-        if let Some(bytes) = load_asset(app, DEMO_HTML) {
-            let html = String::from_utf8_lossy(&bytes).to_string();
-            let dark = !html.contains("data-theme=\"light\"");
-            doc.set_theme(dark);
-            doc.set_viewport(w as f32, h as f32, dpr);
-            doc.set_html(&html);
+    }
+
+    // -- pages ---------------------------------------------------------------
+
+    /// What the engine is currently rendering.
+    #[derive(Clone)]
+    enum Page {
+        Launcher,
+        Demo(&'static str),
+        /// An .html document opened into the app via VIEW/SEND intent.
+        File(String),
+    }
+
+    /// HTML + preferred theme for a page.
+    fn page_html(app: &AndroidApp, page: &Page) -> Option<(String, bool)> {
+        match page {
+            Page::Launcher => {
+                let bytes = load_asset(app, LAUNCHER_HTML)?;
+                Some((String::from_utf8_lossy(&bytes).to_string(), true))
+            }
+            Page::Demo(name) => {
+                let bytes = load_asset(app, &format!("demo/{name}.html"))?;
+                let html = String::from_utf8_lossy(&bytes).to_string();
+                let dark = !html.contains("data-theme=\"light\"");
+                Some((html, dark))
+            }
+            Page::File(html) => Some((html.clone(), false)),
         }
+    }
+
+    /// (Re)load the current page into the document at the given viewport.
+    fn load_page(
+        app: &AndroidApp,
+        doc: &mut Document,
+        page: &Page,
+        gpu_info: &str,
+        w: u32,
+        h: u32,
+        dpr: f32,
+    ) {
+        let Some((mut html, dark)) = page_html(app, page) else {
+            log::warn!("velvet: page content unavailable");
+            return;
+        };
+        if matches!(page, Page::Launcher) {
+            html = html.replace("__GPU_INFO__", gpu_info);
+        }
+        doc.set_theme(dark);
+        doc.set_viewport(w as f32, h as f32, dpr);
+        doc.set_html(&html);
         doc.tick(0.0);
     }
+
+    // -- intents: open .html files into the app (zero Java) ------------------
+
+    /// `jstring`-shaped `JObject` → Rust `String` (None for null).
+    fn jstr(env: &Env<'_>, obj: &JObject<'_>) -> Option<String> {
+        if obj.is_null() {
+            return None;
+        }
+        let s = unsafe { JString::from_raw(env, obj.as_raw()) };
+        let m = s.mutf8_chars(env).ok()?;
+        Some(m.to_string())
+    }
+
+    /// Read a `content://` (or `file://`) URI through the platform
+    /// ContentResolver, so the temporary read grant carried by VIEW/SEND
+    /// intents is honored without any storage permission.
+    fn read_uri_with(
+        env: &mut Env<'_>,
+        resolver: &JObject<'_>,
+        uri: &JObject<'_>,
+    ) -> jni::errors::Result<Vec<u8>> {
+        let stream = env
+            .call_method(
+                resolver,
+                "openInputStream",
+                "(Landroid/net/Uri;)Ljava/io/InputStream;",
+                &[JValue::Object(uri)],
+            )?
+            .l()?;
+        if stream.is_null() {
+            return Err(jni::errors::Error::JniCall(jni::sys::JNI_ERR));
+        }
+        let buf = env.new_byte_array(64 * 1024)?;
+        let buf_obj = unsafe { JObject::from_raw(env, buf.as_raw()) };
+        let mut out = Vec::new();
+        loop {
+            let n = env
+                .call_method(&stream, "read", "([B)I", &[JValue::Object(&buf_obj)])?
+                .i()?;
+            if n < 0 {
+                break;
+            }
+            let chunk = env.convert_byte_array(&buf)?;
+            out.extend_from_slice(&chunk[..n as usize]);
+        }
+        let _ = env.call_method(&stream, "close", "()V", &[]);
+        Ok(out)
+    }
+
+    /// Extract the HTML payload of an incoming VIEW/SEND intent, if any.
+    ///
+    /// - `ACTION_VIEW` with a `content:`/`file:` URI (the "Open with" path).
+    /// - `ACTION_SEND` with `EXTRA_STREAM` (a Uri) or `EXTRA_TEXT` (inline).
+    fn read_intent_html(app: &AndroidApp) -> Option<Vec<u8>> {
+        let vm_ptr = app.vm_as_ptr();
+        if vm_ptr.is_null() {
+            return None;
+        }
+        let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
+        let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+
+        const ACTION_VIEW: &str = "android.intent.action.VIEW";
+        const ACTION_SEND: &str = "android.intent.action.SEND";
+        const EXTRA_STREAM: &str = "android.intent.extra.STREAM";
+        const EXTRA_TEXT: &str = "android.intent.extra.TEXT";
+
+        let result: jni::errors::Result<Option<Vec<u8>>> = vm.attach_current_thread(|env| {
+            let activity = unsafe { JObject::from_raw(env, activity_raw) };
+            let intent = env
+                .call_method(&activity, "getIntent", "()Landroid/content/Intent;", &[])?
+                .l()?;
+            if intent.is_null() {
+                return Ok(None);
+            }
+            let action = env
+                .call_method(&intent, "getAction", "()Ljava/lang/String;", &[])?
+                .l()?;
+            let action = jstr(env, &action).unwrap_or_default();
+            match action.as_str() {
+                ACTION_VIEW => {
+                    let data = env
+                        .call_method(&intent, "getData", "()Landroid/net/Uri;", &[])?
+                        .l()?;
+                    if data.is_null() {
+                        return Ok(None);
+                    }
+                    let scheme = env
+                        .call_method(&data, "getScheme", "()Ljava/lang/String;", &[])?
+                        .l()?;
+                    let scheme = jstr(env, &scheme).unwrap_or_default();
+                    // No network support (no INTERNET permission); content://
+                    // and file:// cover the file-manager flows.
+                    if scheme != "content" && scheme != "file" {
+                        log::info!("velvet: ignoring VIEW intent with scheme '{scheme}'");
+                        return Ok(None);
+                    }
+                    let resolver = env
+                        .call_method(
+                            &activity,
+                            "getContentResolver",
+                            "()Landroid/content/ContentResolver;",
+                            &[],
+                        )?
+                        .l()?;
+                    read_uri_with(env, &resolver, &data).map(Some)
+                }
+                ACTION_SEND => {
+                    let extra = env.new_string(EXTRA_STREAM)?;
+                    let extra_obj = unsafe { JObject::from_raw(env, extra.as_raw()) };
+                    let stream = env
+                        .call_method(
+                            &intent,
+                            "getParcelableExtra",
+                            "(Ljava/lang/String;)Landroid/os/Parcelable;",
+                            &[JValue::Object(&extra_obj)],
+                        )?
+                        .l()?;
+                    if !stream.is_null() {
+                        let resolver = env
+                            .call_method(
+                                &activity,
+                                "getContentResolver",
+                                "()Landroid/content/ContentResolver;",
+                                &[],
+                            )?
+                            .l()?;
+                        return read_uri_with(env, &resolver, &stream).map(Some);
+                    }
+                    let extra = env.new_string(EXTRA_TEXT)?;
+                    let extra_obj = unsafe { JObject::from_raw(env, extra.as_raw()) };
+                    let text = env
+                        .call_method(
+                            &intent,
+                            "getStringExtra",
+                            "(Ljava/lang/String;)Ljava/lang/String;",
+                            &[JValue::Object(&extra_obj)],
+                        )?
+                        .l()?;
+                    match jstr(env, &text) {
+                        Some(t) => Ok(Some(t.into_bytes())),
+                        None => Ok(None),
+                    }
+                }
+                _ => Ok(None),
+            }
+        });
+
+        match result {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("velvet: reading intent payload failed: {e}");
+                // Leave the JVM thread clean for android-activity's own calls.
+                let _ = vm.attach_current_thread(|env: &mut Env<'_>| -> jni::errors::Result<()> {
+                    if env.exception_occurred().is_some() {
+                        env.exception_clear();
+                    }
+                    Ok(())
+                });
+                None
+            }
+        }
+    }
+
+    /// Best-effort Toast on the Java main thread (visible GPU status without
+    /// adb). Errors are logged, never fatal.
+    fn show_toast(app: &AndroidApp, msg: String) {
+        let app = app.clone();
+        app.run_on_java_main_thread(Box::new(move || {
+            let vm_ptr = app.vm_as_ptr();
+            if vm_ptr.is_null() {
+                return;
+            }
+            let vm = unsafe { JavaVM::from_raw(vm_ptr.cast()) };
+            let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+            let result: jni::errors::Result<()> = vm.attach_current_thread(|env| {
+                let activity = unsafe { JObject::from_raw(env, activity_raw) };
+                let text = env.new_string(&msg)?;
+                let text_obj = unsafe { JObject::from_raw(env, text.as_raw()) };
+                let cls = env.find_class("android/widget/Toast")?;
+                let cls_obj = unsafe { JObject::from_raw(env, cls.as_raw()) };
+                let toast = env
+                    .call_static_method(
+                        &cls_obj,
+                        "makeText",
+                        "(Landroid/content/Context;Ljava/lang/CharSequence;I)Landroid/widget/Toast;",
+                        &[
+                            JValue::Object(&activity),
+                            JValue::Object(&text_obj),
+                            JValue::Int(1), // Toast.LENGTH_LONG
+                        ],
+                    )?
+                    .l()?;
+                env.call_method(&toast, "show", "()V", &[])?;
+                Ok(())
+            });
+            if let Err(e) = result {
+                log::error!("velvet: toast failed: {e}");
+                let _ = vm.attach_current_thread(|env: &mut Env<'_>| -> jni::errors::Result<()> {
+                    if env.exception_occurred().is_some() {
+                        env.exception_clear();
+                    }
+                    Ok(())
+                });
+            }
+        }));
+    }
+
+    // -- GPU plumbing ---------------------------------------------------------
 
     struct Gfx {
         device: wgpu::Device,
@@ -84,6 +366,12 @@ mod android {
         /// surface each frame (see `create_target`).
         target: wgpu::Texture,
         target_view: wgpu::TextureView,
+        /// Adapter/backend string, surfaced on the launcher page.
+        adapter_info: String,
+        /// Set by wgpu's uncaptured-error handler when the device dies (e.g.
+        /// a Mali Vulkan driver killing its context); triggers a full GPU
+        /// reinitialization, possibly on another backend.
+        device_lost: Arc<AtomicBool>,
     }
 
     /// Vello's `fine` stage writes its output through a compute shader bound
@@ -131,39 +419,87 @@ mod android {
         }
     }
 
-    /// Phase-A GPU setup: the wgpu instance + adapter, created **once** per
-    /// process and reused across setup attempts and window lifecycles. Only
-    /// window-derived resources (surface, device, renderer) are recreated.
-    struct SetupBase {
+    /// One probed GPU backend: a wgpu Instance configured for exactly one
+    /// backend plus its requested adapter (both reusable across surface
+    /// lifecycles).
+    struct BackendProbe {
+        label: &'static str,
         instance: wgpu::Instance,
-        adapter: wgpu::Adapter,
-        adapter_info: String,
+        adapter: Option<wgpu::Adapter>,
+        /// Human-readable adapter string for logs + the launcher page.
+        info: String,
     }
 
-    fn init_instance_adapter() -> Result<SetupBase, String> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| e.to_string())?;
-        let info = adapter.get_info();
-        Ok(SetupBase {
-            adapter_info: format!("{} ({:?})", info.name, info.backend),
-            instance,
-            adapter,
-        })
+    /// Probe every compiled-in backend. Adapters that fail to enumerate are
+    /// kept with `adapter: None` and skipped when creating the GPU context.
+    fn build_probes() -> Vec<BackendProbe> {
+        let env_override = std::env::var("WGPU_BACKEND")
+            .ok()
+            .map(|b| b.to_ascii_lowercase());
+
+        let mut probes = Vec::new();
+        for (backend, label) in [
+            (wgpu::Backends::VULKAN, "Vulkan"),
+            (wgpu::Backends::GL, "OpenGL ES"),
+        ] {
+            if let Some(o) = &env_override {
+                let want = match o.as_str() {
+                    "vulkan" => wgpu::Backends::VULKAN,
+                    "gl" | "gles" | "opengl" | "opengles" => wgpu::Backends::GL,
+                    _ => wgpu::Backends::all(),
+                };
+                if !want.contains(backend) {
+                    continue;
+                }
+            }
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backend;
+            let instance = wgpu::Instance::new(desc);
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                }))
+                .ok();
+            let mut info = "unavailable".to_string();
+            if let Some(a) = &adapter {
+                let i = a.get_info();
+                info = format!("{} ({:?})", i.name, i.backend);
+            }
+            log::info!("velvet backend probe [{label}]: {info}");
+            probes.push(BackendProbe {
+                label,
+                instance,
+                adapter,
+                info,
+            });
+        }
+
+        if env_override.is_none() {
+            // Prefer GLES on Mali: the Vulkan (DVK) drivers on Arm/MediaTek
+            // parts crash on compute-heavy pipelines (vello) while their GLES
+            // driver is the mature path (the same chips run most Android
+            // games through GLES). Vulkan stays first everywhere else.
+            // Adapter names report the GPU model ("Mali-G52 …") on both the
+            // Vulkan and GLES backends.
+            probes.sort_by_key(|p| {
+                if p.info.to_lowercase().contains("mali") {
+                    0
+                } else {
+                    1
+                }
+            });
+        }
+        probes
     }
 
     /// Request a device with limits clamped to what the adapter actually
     /// supports. wgpu's default limits request `max_texture_dimension_2d`
     /// of 8192, while a large share of Android GPUs (Mali/Adreno mid-range)
-    /// only expose 4096 — an unclamped request fails device creation, which
-    /// used to leave the app on a permanent black screen (and the retry
-    /// loop churning the window until the platform killed it). Downlevel
-    /// limits are the second rung for stricter drivers.
+    /// only expose 4096 — an unclamped request fails device creation.
+    /// Downlevel limits are the second rung for stricter drivers.
     fn request_device(
         adapter: &wgpu::Adapter,
         limits: wgpu::Limits,
@@ -179,24 +515,29 @@ mod android {
     }
 
     fn create_gfx<W: HasWindowHandle>(
-        base: &SetupBase,
+        probe: &BackendProbe,
         window: &W,
         win_w: u32,
         win_h: u32,
     ) -> Result<Gfx, String> {
+        let adapter = probe
+            .adapter
+            .as_ref()
+            .ok_or_else(|| format!("{}: no adapter", probe.label))?;
         let raw_window_handle = window.window_handle().map_err(|e| e.to_string())?.as_raw();
         let raw_display_handle = RawDisplayHandle::Android(AndroidDisplayHandle::new());
         let surface = unsafe {
-            base.instance
+            probe
+                .instance
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: Some(raw_display_handle),
                     raw_window_handle,
                 })
                 .map_err(|e| e.to_string())?
         };
-        let adapter_limits = base.adapter.limits();
+        let adapter_limits = adapter.limits();
         let limits = wgpu::Limits::default().or_worse_values_from(&adapter_limits);
-        let (device, queue) = match request_device(&base.adapter, limits) {
+        let (device, queue) = match request_device(adapter, limits) {
             Ok(dq) => dq,
             Err(primary) => {
                 let downlevel =
@@ -204,17 +545,24 @@ mod android {
                 log::warn!(
                     "device request at default limits failed ({primary}); retrying at downlevel limits"
                 );
-                request_device(&base.adapter, downlevel)
+                request_device(adapter, downlevel)
                     .map_err(|e| format!("device creation failed: {primary} / downlevel: {e}"))?
             }
         };
         // Surface wgpu validation errors in logcat instead of aborting the
         // process (wgpu's default uncaptured-error handler panics — one
         // driver validation quirk would otherwise take the whole app down).
-        device.on_uncaptured_error(Arc::new(|err| {
+        // A lost device is flagged so the loop can rebuild the GPU stack.
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = device_lost.clone();
+        device.on_uncaptured_error(Arc::new(move |err| {
+            let msg = err.to_string().to_lowercase();
+            if msg.contains("lost") {
+                lost_flag.store(true, Ordering::Relaxed);
+            }
             log::error!("wgpu uncaptured error (frame may be skipped): {err}");
         }));
-        let caps = surface.get_capabilities(&base.adapter);
+        let caps = surface.get_capabilities(adapter);
         // Non-sRGB 8-bit formats only (see `create_target` for why): the blit
         // stores Vello's display-encoded pixels verbatim, so an sRGB surface
         // would double-encode them.
@@ -255,6 +603,8 @@ mod android {
             size,
             target,
             target_view,
+            adapter_info: probe.info.clone(),
+            device_lost,
         })
     }
 
@@ -273,14 +623,60 @@ mod android {
         gfx.surface.configure(&gfx.device, &config);
     }
 
+    /// Describe a panic payload for logging (driver code may panic through
+    /// wgpu's panic paths; `catch_unwind` turns those into backend skips).
+    fn panic_msg(p: &Box<dyn std::any::Any + Send>) -> String {
+        if let Some(s) = p.downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = p.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic".to_string()
+        }
+    }
+
+    /// Resolve a click to a launcher demo target: the tapped node (or any of
+    /// its ancestors) carries an `id="demo-<name>"`.
+    fn demo_target_from_click(doc: &Document, node: NodeId) -> Option<&'static str> {
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(id) = doc.dom.node(node).element().and_then(|e| e.id()) {
+            ids.push(id.to_string());
+        }
+        for a in doc.dom.ancestors(node) {
+            if let Some(id) = doc.dom.node(a).element().and_then(|e| e.id()) {
+                ids.push(id.to_string());
+            }
+        }
+        DEMOS
+            .iter()
+            .find(|d| ids.iter().any(|id| id == format!("demo-{d}")))
+            .copied()
+    }
+
     pub fn run(app: AndroidApp) {
+        // Panic hook → logcat (stderr from a NativeActivity disappears).
+        std::panic::set_hook(Box::new(|info| {
+            log::error!("velvet panic: {info}");
+        }));
+
+        // Opened into the app (VIEW/SEND .html)? Otherwise start at the
+        // launcher page.
+        let mut page = match read_intent_html(&app) {
+            Some(bytes) => {
+                log::info!("velvet: opened .html from intent ({} bytes)", bytes.len());
+                Page::File(String::from_utf8_lossy(&bytes).to_string())
+            }
+            None => Page::Launcher,
+        };
+
         let mut doc: Option<Document> = None;
         let mut gfx: Option<Gfx> = None;
         let mut dpr = 1.0f32;
         let mut scene = vello::Scene::new();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let mut need_setup = true;
-        let mut base: Option<SetupBase> = None;
+        let mut probes: Option<Vec<BackendProbe>> = None;
+        let mut probe_ix = 0usize;
         let mut setup_attempts = 0u32;
         let mut setup_gave_up = false;
         let mut setup_backoff_ms = 16u64;
@@ -288,18 +684,29 @@ mod android {
         let mut render_failures = 0u32;
         let mut destroyed = false;
 
+        // Touch state for drag-to-scroll + tap disambiguation.
+        let mut finger_down = false;
+        let mut dragging = false;
+        let mut drag_total = 0.0f32;
+        let mut drag_accum = (0.0f32, 0.0f32);
+        let mut last_pos = (0.0f32, 0.0f32);
+
         loop {
             // Frame pump: poll lifecycle/input with a small timeout; render
             // whenever the window is alive.
             let mut input_batch: Vec<(MotionAction, f32, f32)> = Vec::new();
+            let mut back_pressed = false;
             app.poll_events(Some(Duration::from_millis(8)), |event| match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     // Fresh window: start a new setup epoch (bounded retries
-                    // reset; the instance/adapter survive and are reused).
+                    // reset; probes are rebuilt since a lost device may have
+                    // taken adapters with it).
                     need_setup = true;
                     setup_attempts = 0;
                     setup_gave_up = false;
                     setup_backoff_ms = 16;
+                    probes = None;
+                    probe_ix = 0;
                 }
                 PollEvent::Main(MainEvent::WindowResized { .. })
                 | PollEvent::Main(MainEvent::RedrawNeeded { .. }) => {
@@ -327,24 +734,33 @@ mod android {
                         Err(_) => return,
                     };
                     loop {
-                        let mut handled = false;
                         let more = iter.next(|e| match e {
                             InputEvent::MotionEvent(m) => {
-                                let action = m.action();
                                 if m.pointer_count() > 0 {
                                     let p = m.pointer_at_index(0);
-                                    input_batch.push((action, p.x(), p.y()));
+                                    input_batch.push((m.action(), p.x(), p.y()));
                                 }
-                                handled = true;
                                 InputStatus::Handled
                             }
-                            InputEvent::KeyEvent(_) => InputStatus::Unhandled,
+                            InputEvent::KeyEvent(k) => {
+                                let is_back = matches!(k.action(), KeyAction::Down)
+                                    && matches!(k.key_code(), Keycode::Back);
+                                // From a demo/file page Back returns to the
+                                // launcher (consumed); at the launcher it
+                                // falls through to the platform, which
+                                // finishes the activity as usual.
+                                if is_back && !matches!(page, Page::Launcher) {
+                                    back_pressed = true;
+                                    InputStatus::Handled
+                                } else {
+                                    InputStatus::Unhandled
+                                }
+                            }
                             _ => InputStatus::Unhandled,
                         });
                         if !more {
                             break;
                         }
-                        let _ = handled;
                     }
                 }
                 _ => {}
@@ -353,38 +769,52 @@ mod android {
                 break;
             }
 
+            // Back navigation: return to the launcher page.
+            if back_pressed {
+                page = Page::Launcher;
+                if let (Some(doc), Some(g)) = (doc.as_mut(), gfx.as_ref()) {
+                    let info = gfx
+                        .as_ref()
+                        .map(|g| g.adapter_info.clone())
+                        .unwrap_or_default();
+                    load_page(&app, doc, &page, &info, g.size.0, g.size.1, dpr);
+                }
+            }
+
             // Lazily create GPU + document once a native window exists.
             if need_setup && !setup_gave_up {
                 if let Some(window) = app.native_window() {
-                    // Phase A (instance + adapter) runs once; it is window-
-                    // independent and must not be redone per attempt.
-                    if base.is_none() {
-                        match init_instance_adapter() {
-                            Ok(b) => {
-                                log::info!("velvet GPU adapter: {}", b.adapter_info);
-                                base = Some(b);
-                            }
-                            Err(err) => {
-                                setup_attempts += 1;
-                                log::error!(
-                                    "GPU adapter init failed (attempt {setup_attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
-                                );
-                                if setup_attempts >= MAX_SETUP_ATTEMPTS {
-                                    setup_gave_up = true;
-                                    log::error!(
-                                        "giving up GPU setup until the next window event; app stays black but alive"
-                                    );
-                                } else {
-                                    std::thread::sleep(Duration::from_millis(setup_backoff_ms));
-                                    setup_backoff_ms = (setup_backoff_ms * 2).min(512);
-                                }
-                                continue;
-                            }
+                    if probes.is_none() {
+                        let list = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            build_probes()
+                        }))
+                        .unwrap_or_default();
+                        probe_ix = 0;
+                        setup_attempts = 0;
+                        if list.is_empty() {
+                            setup_gave_up = true;
+                            log::error!("velvet: no GPU backend probed; staying alive but black");
+                            show_toast(&app, "velvet: no GPU backend available".into());
+                            continue;
                         }
+                        probes = Some(list);
                     }
-                    let base_ref = base.as_ref().expect("adapter set above");
+                    let list = probes.as_ref().expect("probes set above");
+                    if probe_ix >= list.len() {
+                        setup_gave_up = true;
+                        log::error!(
+                            "velvet: every GPU backend failed setup; staying alive but black"
+                        );
+                        show_toast(&app, "velvet: GPU setup failed on all backends".into());
+                        continue;
+                    }
+                    let probe = &list[probe_ix];
                     let (ww, wh) = (window.width().max(1) as u32, window.height().max(1) as u32);
-                    match create_gfx(base_ref, &window, ww, wh) {
+                    let created = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        create_gfx(probe, &window, ww, wh)
+                    }))
+                    .unwrap_or_else(|p| Err(format!("panic: {}", panic_msg(&p))));
+                    match created {
                         Ok(g) => {
                             dpr = app
                                 .config()
@@ -392,34 +822,55 @@ mod android {
                                 .map(|d| d as f32 / 160.0)
                                 .unwrap_or(1.0)
                                 .max(1.0);
-                            let mut d = Document::new();
-                            setup_document(&app, &mut d, dpr, g.size.0, g.size.1);
+                            if doc.is_none() {
+                                let mut d = Document::new();
+                                register_assets(&app, &mut d);
+                                doc = Some(d);
+                            }
+                            if let Some(doc) = doc.as_mut() {
+                                load_page(&app, doc, &page, &probe.info, g.size.0, g.size.1, dpr);
+                            }
                             log::info!(
-                                "velvet initialized: {}x{} px, dpr {dpr:.2} — rendering first frame",
+                                "velvet initialized via {}: {}x{} px, dpr {dpr:.2} — rendering first frame",
+                                probe.label,
                                 g.size.0,
                                 g.size.1
                             );
-                            doc = Some(d);
                             gfx = Some(g);
                             need_setup = false;
                             setup_attempts = 0;
                             setup_backoff_ms = 16;
+                            rendered_frames = 0;
+                            render_failures = 0;
                         }
                         Err(err) => {
                             // Retry a bounded number of times with backoff —
-                            // a failed attempt frees its surface/device, so a
-                            // tight retry loop would hammer the driver with
-                            // fresh VkInstance + VkSurface creation on the
-                            // window (which the platform eventually kills).
+                            // a failed attempt frees its surface/device, so
+                            // a tight retry loop would hammer the driver.
+                            // Once the budget is spent, try the next backend
+                            // probe instead of giving up on the GPU.
                             setup_attempts += 1;
                             log::error!(
-                                "GPU setup failed (attempt {setup_attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
+                                "GPU setup failed on {} (attempt {setup_attempts}/{MAX_SETUP_ATTEMPTS}): {err}",
+                                probe.label
                             );
                             if setup_attempts >= MAX_SETUP_ATTEMPTS {
-                                setup_gave_up = true;
-                                log::error!(
-                                    "giving up GPU setup until the next window event; app stays black but alive"
-                                );
+                                let skipped = probe.label;
+                                probe_ix += 1;
+                                setup_attempts = 0;
+                                if probe_ix < list.len() {
+                                    log::info!(
+                                        "velvet: falling back from {skipped} to {}",
+                                        list[probe_ix].label
+                                    );
+                                    show_toast(
+                                        &app,
+                                        format!(
+                                            "velvet: {skipped} unavailable, trying {}",
+                                            list[probe_ix].label
+                                        ),
+                                    );
+                                }
                             } else {
                                 std::thread::sleep(Duration::from_millis(setup_backoff_ms));
                                 setup_backoff_ms = (setup_backoff_ms * 2).min(512);
@@ -430,28 +881,80 @@ mod android {
                 }
             }
 
-            // Input batch → engine pointer events (touch → hover emulation).
+            // Input batch → engine pointer events (touch → hover emulation,
+            // drag → scroll, release → clicks).
+            let mut clicked: Option<&'static str> = None;
             if let Some(doc) = doc.as_mut() {
                 for (action, x, y) in input_batch.drain(..) {
                     match action {
                         MotionAction::Down => {
+                            finger_down = true;
+                            dragging = false;
+                            drag_total = 0.0;
+                            drag_accum = (0.0, 0.0);
+                            last_pos = (x, y);
                             doc.pointer_move(x, y);
                             doc.pointer_down(x, y);
                         }
-                        MotionAction::Up | MotionAction::Cancel => {
-                            doc.pointer_move(x, y);
-                            let _ = doc.pointer_up(x, y);
-                        }
                         MotionAction::Move | MotionAction::HoverMove => {
                             doc.pointer_move(x, y);
+                            if finger_down {
+                                let dx = x - last_pos.0;
+                                let dy = y - last_pos.1;
+                                last_pos = (x, y);
+                                drag_accum.0 += dx;
+                                drag_accum.1 += dy;
+                                drag_total += dx.abs() + dy.abs();
+                                if drag_total > DRAG_SLOP_PX {
+                                    dragging = true;
+                                    doc.scroll(x, y, -drag_accum.0, -drag_accum.1);
+                                    drag_accum = (0.0, 0.0);
+                                }
+                            }
+                        }
+                        MotionAction::Up | MotionAction::Cancel => {
+                            doc.pointer_move(x, y);
+                            let events = doc.pointer_up(x, y);
+                            finger_down = false;
+                            if !dragging {
+                                for ev in events {
+                                    if let UiEvent::Click { node, .. } = ev {
+                                        if let Some(demo) = demo_target_from_click(doc, node) {
+                                            clicked = Some(demo);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         _ => {}
                     }
                 }
             }
+            if let Some(demo) = clicked {
+                log::info!("velvet: launcher → demo '{demo}'");
+                page = Page::Demo(demo);
+                if let (Some(doc), Some(g)) = (doc.as_mut(), gfx.as_ref()) {
+                    let info = g.adapter_info.clone();
+                    load_page(&app, doc, &page, &info, g.size.0, g.size.1, dpr);
+                }
+            }
 
             // Tick + render.
             let now = start.elapsed().as_secs_f64();
+            if gfx
+                .as_ref()
+                .map(|g| g.device_lost.load(Ordering::Relaxed))
+                .unwrap_or(false)
+            {
+                log::error!("velvet: GPU device lost — reinitializing");
+                gfx = None;
+                need_setup = true;
+                probes = None;
+                probe_ix = 0;
+                setup_attempts = 0;
+                continue;
+            }
+            let mut backend_failed = false;
             if let (Some(doc), Some(g)) = (doc.as_mut(), gfx.as_mut()) {
                 let needs_repaint = doc.tick(now);
                 if needs_repaint {
@@ -499,15 +1002,21 @@ mod android {
                                     );
                                 }
                                 rendered_frames += 1;
+                                render_failures = 0;
                             } else {
-                                // Logged (rate-limited), not fatal: the next
-                                // frame retries. Driver-level errors surface
-                                // through the uncaptured-error handler too.
+                                // Logged (rate-limited), not immediately
+                                // fatal: the next frame retries. Sustained
+                                // failure means this backend is unusable —
+                                // fall back instead of spinning forever.
                                 render_failures += 1;
                                 if render_failures <= 5 || render_failures % 120 == 0 {
                                     log::error!(
                                         "vello render_to_texture failed (#{render_failures})"
                                     );
+                                }
+                                if render_failures >= MAX_RENDER_FAILURES {
+                                    log::error!("velvet: sustained render failures — falling back");
+                                    backend_failed = true;
                                 }
                             }
                         }
@@ -539,6 +1048,13 @@ mod android {
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(16));
+            }
+            if backend_failed {
+                gfx = None;
+                need_setup = true;
+                probe_ix += 1;
+                setup_attempts = 0;
+                continue;
             }
         }
     }
