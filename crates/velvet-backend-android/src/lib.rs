@@ -24,15 +24,19 @@
 //!
 //! # GPU backend selection
 //!
-//! Backends are probed (adapter requested) up front and tried in a
-//! device-aware order. On Mali GPUs (Arm) the GLES driver is the mature path:
-//! the Vulkan (DVK) drivers shipped on MediaTek/Arm parts are known to crash
-//! the process on compute-heavy workloads like vello's, so GLES is preferred
-//! there. Elsewhere Vulkan goes first. `WGPU_BACKEND=vulkan|gl|all` overrides
-//! the order (handy with `adb shell`). A backend that fails device/renderer
-//! creation, loses the device, or keeps failing to present a frame is skipped
-//! in favor of the next one; the process never aborts on GPU errors —
-//! failures surface in logcat and via a Toast, and the app stays alive.
+//! Backends are probed (adapter requested) up front; on Android **GLES goes
+//! first** (its drivers are the mature path on those chips; the Vulkan
+//! (DVK) drivers shipped on MediaTek/Arm parts are historically flaky for
+//! compute-heavy pipelines like vello's), then Vulkan. Note both backends
+//! report the same Mali adapter on such devices, so name-based ordering
+//! can't tell them apart. `WGPU_BACKEND=vulkan|gl|all` overrides the order
+//! (handy with `adb shell`). A backend that fails device/renderer creation,
+//! loses the device, keeps failing to present, or panics repeatedly inside
+//! a frame is skipped in favor of the next one; the process never aborts on
+//! GPU errors — failures surface in logcat and via a Toast, and the app
+//! stays alive. Frames run under a panic guard: a panicking frame is
+//! contained, the surface reconfigured, and sustained panics trigger the
+//! backend fallback.
 
 #[cfg(target_os = "android")]
 mod android {
@@ -57,6 +61,10 @@ mod android {
     /// Consecutive failed frame presentations before we conclude the current
     /// backend is unusable and fall back to the next one (~0.75 s at 60 Hz).
     const MAX_RENDER_FAILURES: u32 = 45;
+    /// Panicked frames (wgpu raises some surface-validation problems as
+    /// panics) tolerated before the backend is deemed unusable and we fall
+    /// back to the next one.
+    const MAX_FRAME_PANICS: u32 = 4;
     /// Finger travel (px) that turns a touch into a scroll drag; a drag
     /// suppresses the click the finger would otherwise land.
     const DRAG_SLOP_PX: f32 = 12.0;
@@ -502,19 +510,16 @@ mod android {
         }
 
         if env_override.is_none() {
-            // Prefer GLES on Mali: the Vulkan (DVK) drivers on Arm/MediaTek
-            // parts crash on compute-heavy pipelines (vello) while their GLES
-            // driver is the mature path (the same chips run most Android
-            // games through GLES). Vulkan stays first everywhere else.
-            // Adapter names report the GPU model ("Mali-G52 …") on both the
-            // Vulkan and GLES backends.
-            probes.sort_by_key(|p| {
-                if p.info.to_lowercase().contains("mali") {
-                    0
-                } else {
-                    1
-                }
-            });
+            // Android GLES-first, unconditionally: on MediaTek/Arm parts both
+            // backends report the SAME Mali adapter ("Mali-G52 MC2" via
+            // Vulkan and via GLES), so name-based ordering ties and is
+            // useless. The GLES drivers on those chips are the mature path
+            // (they run most Android games) while the Vulkan (DVK) drivers
+            // are historically flaky for compute-heavy pipelines like
+            // vello's. Probes are built [Vulkan, GLES] — flip so GLES is
+            // tried first; a misbehaving GLES still falls back to Vulkan at
+            // runtime.
+            probes.reverse();
         }
         probes
     }
@@ -617,7 +622,7 @@ mod android {
         .map_err(|e| e.to_string())?;
         let (target, target_view) = create_target(&device, size);
         let blitter = wgpu::util::TextureBlitter::new(&device, format);
-        Ok(Gfx {
+        let gfx = Gfx {
             device,
             queue,
             surface,
@@ -629,7 +634,16 @@ mod android {
             target_view,
             adapter_info: probe.info.clone(),
             device_lost,
-        })
+        };
+        // Configure the surface BEFORE the first get_current_texture. wgpu 30
+        // panics with "Surface is not configured for presentation" otherwise —
+        // which took the whole app down on the very first presented frame
+        // (multi-second black screen = driver init + vello pipeline
+        // compilation, then the panic). The other configure() call sites
+        // (resize / outdated-surface recovery) can never run before a first
+        // frame exists, so this was the actual launch crash all along.
+        configure(&gfx);
+        Ok(gfx)
     }
 
     fn configure(gfx: &Gfx) {
@@ -706,6 +720,7 @@ mod android {
         let mut setup_backoff_ms = 16u64;
         let mut rendered_frames = 0u32;
         let mut render_failures = 0u32;
+        let mut frame_panics = 0u32;
         let mut destroyed = false;
 
         // Touch state for drag-to-scroll + tap disambiguation.
@@ -866,6 +881,7 @@ mod android {
                             setup_backoff_ms = 16;
                             rendered_frames = 0;
                             render_failures = 0;
+                            frame_panics = 0;
                         }
                         Err(err) => {
                             // Retry a bounded number of times with backoff —
@@ -980,94 +996,125 @@ mod android {
             }
             let mut backend_failed = false;
             if let (Some(doc), Some(g)) = (doc.as_mut(), gfx.as_mut()) {
-                let needs_repaint = doc.tick(now);
-                if needs_repaint {
-                    scene.reset();
-                    doc.render(&mut scene);
-                    match g.surface.get_current_texture() {
-                        wgpu::CurrentSurfaceTexture::Success(t)
-                        | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                            let surface_view = t
-                                .texture
-                                .create_view(&wgpu::TextureViewDescriptor::default());
-                            let params = vello::RenderParams {
-                                base_color: peniko::Color::from_rgba8(255, 255, 255, 255),
-                                width: g.size.0.max(1),
-                                height: g.size.1.max(1),
-                                antialiasing_method: vello::AaConfig::Area,
-                            };
-                            if let Ok(()) = g.renderer.render_to_texture(
-                                &g.device,
-                                &g.queue,
-                                &scene,
-                                &g.target_view,
-                                &params,
-                            ) {
-                                // Blit the rendered frame onto the swapchain
-                                // (separate pass; Vello already submitted its
-                                // compute work to the same queue).
-                                let mut encoder = g.device.create_command_encoder(
-                                    &wgpu::CommandEncoderDescriptor {
-                                        label: Some("velvet-blit"),
-                                    },
-                                );
-                                g.blitter.copy(
+                // Panic guard: wgpu raises some surface-validation problems
+                // as panics (e.g. "Surface is not configured for
+                // presentation" from get_current_texture). A panic here must
+                // never take the app down — contain it, reconfigure the
+                // surface, and if it keeps happening fall back to the next
+                // backend.
+                let frame = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let needs_repaint = doc.tick(now);
+                    if needs_repaint {
+                        scene.reset();
+                        doc.render(&mut scene);
+                        match g.surface.get_current_texture() {
+                            wgpu::CurrentSurfaceTexture::Success(t)
+                            | wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
+                                let surface_view = t
+                                    .texture
+                                    .create_view(&wgpu::TextureViewDescriptor::default());
+                                let params = vello::RenderParams {
+                                    base_color: peniko::Color::from_rgba8(255, 255, 255, 255),
+                                    width: g.size.0.max(1),
+                                    height: g.size.1.max(1),
+                                    antialiasing_method: vello::AaConfig::Area,
+                                };
+                                if let Ok(()) = g.renderer.render_to_texture(
                                     &g.device,
-                                    &mut encoder,
+                                    &g.queue,
+                                    &scene,
                                     &g.target_view,
-                                    &surface_view,
-                                );
-                                g.queue.submit([encoder.finish()]);
-                                g.queue.present(t);
-                                if rendered_frames == 0 {
-                                    log::info!(
-                                        "first frame presented after {:.1}s",
-                                        start.elapsed().as_secs_f64()
+                                    &params,
+                                ) {
+                                    // Blit the rendered frame onto the swapchain
+                                    // (separate pass; Vello already submitted its
+                                    // compute work to the same queue).
+                                    let mut encoder = g.device.create_command_encoder(
+                                        &wgpu::CommandEncoderDescriptor {
+                                            label: Some("velvet-blit"),
+                                        },
                                     );
-                                }
-                                rendered_frames += 1;
-                                render_failures = 0;
-                            } else {
-                                // Logged (rate-limited), not immediately
-                                // fatal: the next frame retries. Sustained
-                                // failure means this backend is unusable —
-                                // fall back instead of spinning forever.
-                                render_failures += 1;
-                                if render_failures <= 5 || render_failures % 120 == 0 {
-                                    log::error!(
-                                        "vello render_to_texture failed (#{render_failures})"
+                                    g.blitter.copy(
+                                        &g.device,
+                                        &mut encoder,
+                                        &g.target_view,
+                                        &surface_view,
                                     );
-                                }
-                                if render_failures >= MAX_RENDER_FAILURES {
-                                    log::error!("velvet: sustained render failures — falling back");
-                                    backend_failed = true;
-                                }
-                            }
-                        }
-                        wgpu::CurrentSurfaceTexture::Timeout
-                        | wgpu::CurrentSurfaceTexture::Occluded => {
-                            std::thread::sleep(Duration::from_millis(16));
-                        }
-                        // Surface desynced from the window (rotation, resize,
-                        // restore, lost): reconfigure at the current window
-                        // size and retry on a later frame. A stale surface can
-                        // also happen without a size change (pause/resume,
-                        // driver reset) — reconfigure even when the size is
-                        // unchanged, or the loop would never recover.
-                        wgpu::CurrentSurfaceTexture::Outdated
-                        | wgpu::CurrentSurfaceTexture::Lost
-                        | wgpu::CurrentSurfaceTexture::Validation => {
-                            if let Some(w) = app.native_window() {
-                                let ww = w.width().max(1) as u32;
-                                let wh = w.height().max(1) as u32;
-                                if (ww, wh) != g.size {
-                                    resize_gfx(g, ww, wh);
+                                    g.queue.submit([encoder.finish()]);
+                                    g.queue.present(t);
+                                    if rendered_frames == 0 {
+                                        log::info!(
+                                            "first frame presented after {:.1}s",
+                                            start.elapsed().as_secs_f64()
+                                        );
+                                    }
+                                    rendered_frames += 1;
+                                    render_failures = 0;
                                 } else {
-                                    configure(g);
+                                    // Logged (rate-limited), not immediately
+                                    // fatal: the next frame retries. Sustained
+                                    // failure means this backend is unusable —
+                                    // fall back instead of spinning forever.
+                                    render_failures += 1;
+                                    if render_failures <= 5 || render_failures % 120 == 0 {
+                                        log::error!(
+                                            "vello render_to_texture failed (#{render_failures})"
+                                        );
+                                    }
+                                    if render_failures >= MAX_RENDER_FAILURES {
+                                        log::error!(
+                                            "velvet: sustained render failures — falling back"
+                                        );
+                                        backend_failed = true;
+                                    }
                                 }
                             }
-                            std::thread::sleep(Duration::from_millis(16));
+                            wgpu::CurrentSurfaceTexture::Timeout
+                            | wgpu::CurrentSurfaceTexture::Occluded => {
+                                std::thread::sleep(Duration::from_millis(16));
+                            }
+                            // Surface desynced from the window (rotation, resize,
+                            // restore, lost): reconfigure at the current window
+                            // size and retry on a later frame. A stale surface can
+                            // also happen without a size change (pause/resume,
+                            // driver reset) — reconfigure even when the size is
+                            // unchanged, or the loop would never recover.
+                            wgpu::CurrentSurfaceTexture::Outdated
+                            | wgpu::CurrentSurfaceTexture::Lost
+                            | wgpu::CurrentSurfaceTexture::Validation => {
+                                if let Some(w) = app.native_window() {
+                                    let ww = w.width().max(1) as u32;
+                                    let wh = w.height().max(1) as u32;
+                                    if (ww, wh) != g.size {
+                                        resize_gfx(g, ww, wh);
+                                    } else {
+                                        configure(g);
+                                    }
+                                }
+                                std::thread::sleep(Duration::from_millis(16));
+                            }
                         }
+                    }
+                }));
+                if frame.is_err() {
+                    frame_panics += 1;
+                    log::error!(
+                        "velvet: frame panicked (#{frame_panics}/{MAX_FRAME_PANICS}) — reconfiguring surface"
+                    );
+                    // The surface state is suspect after a mid-frame panic:
+                    // reconfigure (or rebuild at the current window size).
+                    if let Some(w) = app.native_window() {
+                        let ww = w.width().max(1) as u32;
+                        let wh = w.height().max(1) as u32;
+                        if (ww, wh) != g.size {
+                            resize_gfx(g, ww, wh);
+                        } else {
+                            configure(g);
+                        }
+                    }
+                    if frame_panics >= MAX_FRAME_PANICS {
+                        log::error!("velvet: repeated frame panics — falling back");
+                        backend_failed = true;
                     }
                 }
             } else {

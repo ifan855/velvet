@@ -80,13 +80,13 @@ can be opened into the app from any file manager — the manifest registers
 velvet loads the document (the `content://` URI is read through the platform
 ContentResolver over JNI; still zero Java code).
 
-On the GPU side the backend probes adapters and picks a backend per device:
-Mali GPUs (incl. MediaTek's Arm parts) start on **GLES** — their Vulkan
-drivers are known to crash on compute-heavy pipelines like vello's — while
-other devices try Vulkan first, falling back to GLES. A backend that fails
-device creation, loses its device mid-run, or keeps failing to present is
-skipped automatically; failures surface in logcat (`adb logcat -s velvet`)
-and as Toasts. `WGPU_BACKEND=vulkan|gl|all` overrides the order.
+On the GPU side the backend probes adapters and tries **GLES first, then
+Vulkan** on Android (GLES drivers are the mature path on those chips).
+A backend that fails device creation, loses its device mid-run, keeps
+failing to present, or panics inside a frame is skipped automatically;
+frames run under a panic guard. Failures surface in logcat
+(`adb logcat -s velvet`) and as Toasts. `WGPU_BACKEND=vulkan|gl|all`
+overrides the order.
 
 ## What's implemented (v0.2)
 
