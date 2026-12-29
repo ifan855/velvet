@@ -24,19 +24,21 @@
 //!
 //! # GPU backend selection
 //!
-//! Backends are probed (adapter requested) up front; on Android **GLES goes
-//! first** (its drivers are the mature path on those chips; the Vulkan
-//! (DVK) drivers shipped on MediaTek/Arm parts are historically flaky for
-//! compute-heavy pipelines like vello's), then Vulkan. Note both backends
+//! Backends are probed (adapter requested) up front and tried **Vulkan
+//! first, GLES second** on Android — measured on a Helio G80 / Mali-G52
+//! (Galaxy A22 4G): the DVK Vulkan driver creates every vello pipeline
+//! fine, while the GLES driver fails compute-pipeline creation for several
+//! vello stages (naga's ESSL output is rejected), leaving "invalid"
+//! pipelines whose dispatches fail validation forever. Note both backends
 //! report the same Mali adapter on such devices, so name-based ordering
 //! can't tell them apart. `WGPU_BACKEND=vulkan|gl|all` overrides the order
 //! (handy with `adb shell`). A backend that fails device/renderer creation,
-//! loses the device, keeps failing to present, or panics repeatedly inside
-//! a frame is skipped in favor of the next one; the process never aborts on
-//! GPU errors — failures surface in logcat and via a Toast, and the app
-//! stays alive. Frames run under a panic guard: a panicking frame is
-//! contained, the surface reconfigured, and sustained panics trigger the
-//! backend fallback.
+//! loses the device, keeps failing to present, panics repeatedly inside a
+//! frame, or logs uncaptured errors on consecutive frames is skipped in
+//! favor of the next one; the process never aborts on GPU errors — failures
+//! surface in logcat and via a Toast, and the app stays alive. Frames run
+//! under a panic guard: a panicking frame is contained, the surface
+//! reconfigured, and sustained panics trigger the backend fallback.
 
 #[cfg(target_os = "android")]
 mod android {
@@ -46,7 +48,7 @@ mod android {
     use jni::refs::Reference;
     use jni::{jni_sig, jni_str, Env, JavaVM};
     use raw_window_handle::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use velvet_core::dom::NodeId;
@@ -65,6 +67,12 @@ mod android {
     /// panics) tolerated before the backend is deemed unusable and we fall
     /// back to the next one.
     const MAX_FRAME_PANICS: u32 = 4;
+    /// Consecutive frames carrying at least one uncaptured wgpu error before
+    /// the backend is deemed unusable. Needed because some failure modes
+    /// (invalid pipelines created from failed shader compiles) never make
+    /// `render_to_texture` return Err — every dispatch just logs a
+    /// validation error and the frame presents nothing.
+    const MAX_ERROR_FRAMES: u32 = 30;
     /// Finger travel (px) that turns a touch into a scroll drag; a drag
     /// suppresses the click the finger would otherwise land.
     const DRAG_SLOP_PX: f32 = 12.0;
@@ -404,6 +412,10 @@ mod android {
         /// a Mali Vulkan driver killing its context); triggers a full GPU
         /// reinitialization, possibly on another backend.
         device_lost: Arc<AtomicBool>,
+        /// Monotonic count of uncaptured wgpu errors; the loop watches the
+        /// delta per frame to detect backends where every dispatch fails
+        /// (e.g. invalid pipelines from failed shader compiles on GLES).
+        gpu_errors: Arc<AtomicU64>,
     }
 
     /// Vello's `fine` stage writes its output through a compute shader bound
@@ -509,18 +521,13 @@ mod android {
             });
         }
 
-        if env_override.is_none() {
-            // Android GLES-first, unconditionally: on MediaTek/Arm parts both
-            // backends report the SAME Mali adapter ("Mali-G52 MC2" via
-            // Vulkan and via GLES), so name-based ordering ties and is
-            // useless. The GLES drivers on those chips are the mature path
-            // (they run most Android games) while the Vulkan (DVK) drivers
-            // are historically flaky for compute-heavy pipelines like
-            // vello's. Probes are built [Vulkan, GLES] — flip so GLES is
-            // tried first; a misbehaving GLES still falls back to Vulkan at
-            // runtime.
-            probes.reverse();
-        }
+        // Vulkan first on Android (probes are built [Vulkan, GLES]). Measured
+        // on a Helio G80 / Mali-G52 (Galaxy A22): the DVK Vulkan driver
+        // creates every vello pipeline fine, while the GLES driver fails
+        // compute-pipeline creation for several vello stages (naga's ESSL
+        // output is rejected) — those pipelines come back "invalid" and
+        // every dispatch fails validation. GLES stays probed as the fallback
+        // for devices where Vulkan setup fails outright.
         probes
     }
 
@@ -583,12 +590,15 @@ mod android {
         // driver validation quirk would otherwise take the whole app down).
         // A lost device is flagged so the loop can rebuild the GPU stack.
         let device_lost = Arc::new(AtomicBool::new(false));
+        let gpu_errors = Arc::new(AtomicU64::new(0));
         let lost_flag = device_lost.clone();
+        let err_count = gpu_errors.clone();
         device.on_uncaptured_error(Arc::new(move |err| {
             let msg = err.to_string().to_lowercase();
             if msg.contains("lost") {
                 lost_flag.store(true, Ordering::Relaxed);
             }
+            err_count.fetch_add(1, Ordering::Relaxed);
             log::error!("wgpu uncaptured error (frame may be skipped): {err}");
         }));
         let caps = surface.get_capabilities(adapter);
@@ -634,6 +644,7 @@ mod android {
             target_view,
             adapter_info: probe.info.clone(),
             device_lost,
+            gpu_errors,
         };
         // Configure the surface BEFORE the first get_current_texture. wgpu 30
         // panics with "Surface is not configured for presentation" otherwise —
@@ -721,6 +732,8 @@ mod android {
         let mut rendered_frames = 0u32;
         let mut render_failures = 0u32;
         let mut frame_panics = 0u32;
+        let mut gpu_errors_seen = 0u64;
+        let mut error_frames = 0u32;
         let mut destroyed = false;
 
         // Touch state for drag-to-scroll + tap disambiguation.
@@ -882,6 +895,8 @@ mod android {
                             rendered_frames = 0;
                             render_failures = 0;
                             frame_panics = 0;
+                            gpu_errors_seen = 0;
+                            error_frames = 0;
                         }
                         Err(err) => {
                             // Retry a bounded number of times with backoff —
@@ -1116,6 +1131,28 @@ mod android {
                         log::error!("velvet: repeated frame panics — falling back");
                         backend_failed = true;
                     }
+                }
+                // Uncaptured-error accounting: some broken backends never
+                // make `render_to_texture` return Err — every dispatch just
+                // logs a validation error (invalid pipeline etc.) and the
+                // frame presents nothing (black screen). Watch the error
+                // counter's per-frame delta and fall back on consecutive
+                // error-carrying frames.
+                let errs = g.gpu_errors.load(Ordering::Relaxed);
+                if errs > gpu_errors_seen {
+                    gpu_errors_seen = errs;
+                    error_frames += 1;
+                    if error_frames == 1 || error_frames % 10 == 0 {
+                        log::error!(
+                            "velvet: GPU errors on {error_frames} consecutive frames — falling back soon"
+                        );
+                    }
+                    if error_frames >= MAX_ERROR_FRAMES {
+                        log::error!("velvet: sustained GPU errors — falling back");
+                        backend_failed = true;
+                    }
+                } else {
+                    error_frames = 0;
                 }
             } else {
                 std::thread::sleep(Duration::from_millis(16));
