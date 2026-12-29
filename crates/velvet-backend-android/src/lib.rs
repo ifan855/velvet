@@ -517,12 +517,21 @@ mod android {
                         }
                         // Surface desynced from the window (rotation, resize,
                         // restore, lost): reconfigure at the current window
-                        // size and retry on a later frame.
+                        // size and retry on a later frame. A stale surface can
+                        // also happen without a size change (pause/resume,
+                        // driver reset) — reconfigure even when the size is
+                        // unchanged, or the loop would never recover.
                         wgpu::CurrentSurfaceTexture::Outdated
                         | wgpu::CurrentSurfaceTexture::Lost
                         | wgpu::CurrentSurfaceTexture::Validation => {
                             if let Some(w) = app.native_window() {
-                                resize_gfx(g, w.width().max(1) as u32, w.height().max(1) as u32);
+                                let ww = w.width().max(1) as u32;
+                                let wh = w.height().max(1) as u32;
+                                if (ww, wh) != g.size {
+                                    resize_gfx(g, ww, wh);
+                                } else {
+                                    configure(g);
+                                }
                             }
                             std::thread::sleep(Duration::from_millis(16));
                         }
