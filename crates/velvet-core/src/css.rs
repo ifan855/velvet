@@ -396,6 +396,7 @@ props! {
     GridAutoFlow => "grid-auto-flow", GridColumn => "grid-column", GridRow => "grid-row",
     GridArea => "grid-area",
     BoxSizing => "box-sizing", Background => "background", BackgroundColor => "background-color",
+    BackgroundClip => "background-clip", WebkitBackgroundClip => "-webkit-background-clip",
     BackgroundImage => "background-image", BackgroundSize => "background-size",
     BackgroundPosition => "background-position", BackgroundRepeat => "background-repeat",
     Border => "border", BorderWidth => "border-width", BorderStyle => "border-style",

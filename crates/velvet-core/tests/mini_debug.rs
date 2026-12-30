@@ -11,11 +11,11 @@ use velvet_core::style::{ElementState, SelElementProxy};
 fn debug_root_sel() {
     let dom = parse_html("<html><body><p>x</p></body></html>");
     let html_n = dom.element_children(dom.document).next().unwrap();
-    let state = ElementState::default();
+    let states = std::collections::HashMap::new();
     let proxy = SelElementProxy {
         dom: &dom,
         id: html_n,
-        state: &state,
+        states: &states,
         target_pseudo: None,
     };
     println!(

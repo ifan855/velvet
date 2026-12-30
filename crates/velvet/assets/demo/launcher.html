@@ -34,6 +34,9 @@
     text-transform: uppercase;
     color: var(--faint);
   }
+  /* The menu must never depend on an entrance animation completing: tiles
+     animate only their transform, so a stalled clock can never leave them
+     invisible (they used to fade in from opacity 0). */
   .tile {
     display: block;
     padding: 20px 22px;
@@ -48,8 +51,8 @@
   .tile:nth-of-type(2) { animation-delay: 0.12s; }
   .tile:nth-of-type(3) { animation-delay: 0.19s; }
   @keyframes rise {
-    from { transform: translateY(14px); opacity: 0; }
-    to   { transform: translateY(0px); opacity: 1; }
+    from { transform: translateY(14px); }
+    to   { transform: translateY(0px); }
   }
   .tile:active {
     background: oklch(0.99 0.01 260 / 12%);
@@ -82,7 +85,7 @@
 <body>
   <header>
     <h1>velvet</h1>
-    <p>HTML + CSS rendering engine — pick a demo.</p>
+    <p>HTML + CSS rendering engine — pick a page.</p>
     <p class="gpu">__GPU_INFO__</p>
   </header>
 
@@ -97,6 +100,30 @@
   <a href="#" id="demo-controls" class="tile">
     <span class="t">Controls</span>
     <span class="d">Forms: inputs, selects, checkboxes, radios, popups and sliders.</span>
+  </a>
+  <a href="#" id="demo-01-aurora-hero" class="tile">
+    <span class="t">01 · Aurora hero</span>
+    <span class="d">Layered gradients, glass backdrop, entrance keyframes, clamp() and auto-fit grid.</span>
+  </a>
+  <a href="#" id="demo-02-dashboard" class="tile">
+    <span class="t">02 · Dashboard</span>
+    <span class="d">App shell with a sticky header, CSS tab switching, conic donut and a live chart.</span>
+  </a>
+  <a href="#" id="demo-03-storefront" class="tile">
+    <span class="t">03 · Storefront</span>
+    <span class="d">Light storefront: product grid, category filters, gradient art and wishlist states.</span>
+  </a>
+  <a href="#" id="demo-04-forms" class="tile">
+    <span class="t">04 · Forms</span>
+    <span class="d">The full forms subset: inputs, selects, sliders, accordions and swatch pickers.</span>
+  </a>
+  <a href="#" id="demo-05-motion-lab" class="tile">
+    <span class="t">05 · Motion lab</span>
+    <span class="d">Easing rails, per-keyframe easing, individual transform properties, play-state freeze.</span>
+  </a>
+  <a href="#" id="demo-06-editorial" class="tile">
+    <span class="t">06 · Editorial</span>
+    <span class="d">Text rendering: justified measure, decorations, pre code with horizontal scroll, rtl.</span>
   </a>
 
   <p class="hint">

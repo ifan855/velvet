@@ -244,6 +244,9 @@ pub struct ComputedStyle {
     pub transition: TransitionCascade,
     pub animations: Vec<AnimationSpec>,
     pub box_sizing_border: bool,
+    /// `-webkit-background-clip: text` — the gradient paints the glyphs, not
+    /// the element box.
+    pub background_clip_text: bool,
     pub appearance_none: bool,
     pub accent_color: Option<Color>,
     pub caret_color: Option<Color>,
@@ -375,6 +378,7 @@ impl Default for ComputedStyle {
             transition: TransitionCascade::default(),
             animations: Vec::new(),
             box_sizing_border: false,
+            background_clip_text: false,
             appearance_none: false,
             accent_color: None,
             caret_color: None,
@@ -694,7 +698,12 @@ fn media_feature_matches(f: &crate::css::MediaFeature, env: &MediaEnv) -> bool {
 pub struct SelElementProxy<'a> {
     pub dom: &'a Dom,
     pub id: NodeId,
-    pub state: &'a ElementState,
+    /// Full state map: pseudo-classes must resolve against the state of the
+    /// element the compound selector is currently matched against — sibling
+    /// combinators (`input:checked ~ .box`) walk to other elements, and
+    /// propagating the subject's state evaluated `:checked`/`:hover` against
+    /// the wrong node (checked-state styling never matched).
+    pub states: &'a HashMap<NodeId, ElementState>,
     pub target_pseudo: Option<Pseudo>,
 }
 
@@ -726,7 +735,7 @@ impl<'a> SelElement for SelElementProxy<'a> {
             .map(|p| SelElementProxy {
                 dom: self.dom,
                 id: p,
-                state: self.state,
+                states: self.states,
                 target_pseudo: None,
             })
     }
@@ -750,7 +759,7 @@ impl<'a> SelElement for SelElementProxy<'a> {
                 return Some(SelElementProxy {
                     dom: self.dom,
                     id: cur,
-                    state: self.state,
+                    states: self.states,
                     target_pseudo: None,
                 });
             }
@@ -766,7 +775,7 @@ impl<'a> SelElement for SelElementProxy<'a> {
                 return Some(SelElementProxy {
                     dom: self.dom,
                     id: cur,
-                    state: self.state,
+                    states: self.states,
                     target_pseudo: None,
                 });
             }
@@ -782,7 +791,7 @@ impl<'a> SelElement for SelElementProxy<'a> {
             .map(|c| SelElementProxy {
                 dom: self.dom,
                 id: c,
-                state: self.state,
+                states: self.states,
                 target_pseudo: None,
             })
     }
@@ -833,7 +842,10 @@ impl<'a> SelElement for SelElementProxy<'a> {
         pc: &crate::css::PseudoClass,
         _context: &mut MatchingContext<Self::Impl>,
     ) -> bool {
-        self.state.matches(pc)
+        self.states
+            .get(&self.id)
+            .unwrap_or(&ElementState::default())
+            .matches(pc)
     }
 
     fn match_pseudo_element(
@@ -1022,14 +1034,15 @@ fn selector_has_pseudo(selector: &selectors::parser::Selector<crate::css::Select
 fn match_declarations<'a>(
     input: &CascadeInput<'a>,
     node: NodeId,
-    state: &ElementState,
     target_pseudo: Option<Pseudo>,
     candidates: &'a [MatchCandidate],
 ) -> Vec<MatchedDecl<'a>> {
+    // Owned by this function so the `&dyn` reference below outlives `ctx`.
+    let pseudo_match = move |pe: &crate::css::Pseudo| target_pseudo == Some(*pe);
     let proxy = SelElementProxy {
         dom: input.dom,
         id: node,
-        state,
+        states: input.states,
         target_pseudo,
     };
     let mut caches = SelectorCaches::default();
@@ -1054,6 +1067,14 @@ fn match_declarations<'a>(
                 NeedsSelectorFlags::No,
                 MatchingForInvalidation::No,
             );
+            // In ForStatelessPseudoElement mode the selectors crate consumes
+            // the rightmost ::pseudo-element component without calling
+            // `match_pseudo_element` — without this predicate a `::before`
+            // rule also matched the `::after`/`::placeholder` passes, giving
+            // every pseudo text a duplicated, mis-positioned copy.
+            if has_pseudo {
+                ctx.pseudo_element_matching_fn = Some(&pseudo_match);
+            }
             if selectors::matching::matches_selector(selector, 0, None, proxy, &mut ctx) {
                 let spec = c.specificities.get(si).copied().unwrap_or(0);
                 for d in &c.decls {
@@ -1113,7 +1134,6 @@ fn cascade_element(
     root_font_size: &mut f32,
 ) {
     let _ = media_env;
-    let state = input.states.get(&node).copied().unwrap_or_default();
     let style = &mut ComputedStyle::child_from_parent(parent_style);
 
     // Inline `style=""` attribute: parsed as author declarations, top priority.
@@ -1127,7 +1147,7 @@ fn cascade_element(
         .unwrap_or_default();
 
     let candidates = &input.candidates;
-    let mut matched = match_declarations(input, node, &state, None, candidates);
+    let mut matched = match_declarations(input, node, None, candidates);
     for d in &inline_decls {
         matched.push(MatchedDecl {
             origin: Origin::Author,
@@ -1174,7 +1194,7 @@ fn cascade_element(
 
     // Pseudo-element styles.
     for pe in [Pseudo::Before, Pseudo::After, Pseudo::Placeholder] {
-        let mut pmatched = match_declarations(input, node, &state, Some(pe), candidates);
+        let mut pmatched = match_declarations(input, node, Some(pe), candidates);
         if pmatched.is_empty() {
             continue;
         }
@@ -1339,6 +1359,10 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
         }
         (PropertyId::Background, PV::Color(c)) => {
             style.background = vec![BackgroundLayer::color_only(Some(c))];
+        }
+        (PropertyId::BackgroundClip, PV::Keyword(k))
+        | (PropertyId::WebkitBackgroundClip, PV::Keyword(k)) => {
+            style.background_clip_text = k == "text";
         }
         (PropertyId::Background, PV::Keyword(k)) if k == "none" => {
             style.background = Vec::new();

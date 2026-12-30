@@ -186,8 +186,13 @@ impl Document {
                 if e.attr("checked").is_some() {
                     st.checked = true;
                 }
+                // :placeholder-shown matches only while the placeholder is
+                // actually displayed (empty value), per css-selectors-4.
                 if let Some(ph) = e.attr("placeholder") {
-                    if !ph.is_empty() {
+                    if !ph.is_empty()
+                        && e.attr("value").map(|v| v.is_empty()).unwrap_or(true)
+                        && !self.values.contains_key(&el)
+                    {
                         st.placeholder_shown = true;
                     }
                 }
@@ -536,6 +541,24 @@ impl Document {
                 .any(|(_, a)| AnimationTimeline::anim_in_flight(a, self.now))
     }
 
+    /// Like `is_busy`, evaluated at an explicit clock. Embedders whose loops
+    /// block on events between ticks must pass the CURRENT time: after a
+    /// blocking wait the last-ticked clock is stale, and animations that have
+    /// since come into flight would read as "idle" — the loop would then
+    /// block until the animation's END, freezing it until it jumped to its
+    /// final frame.
+    pub fn is_busy_at(&self, now: f64) -> bool {
+        self.dirty_style
+            || self.dirty_layout
+            || self.dirty_paint
+            || !self.timeline.transitions.is_empty()
+            || self
+                .timeline
+                .anims
+                .iter()
+                .any(|(_, a)| AnimationTimeline::anim_in_flight(a, now))
+    }
+
     /// Earliest future clock time at which the document will need a tick
     /// (delayed animations starting etc.). `None` = fully idle; an embedder
     /// with an idle document can block on input/lifecycle events and wake on
@@ -564,6 +587,7 @@ impl Document {
         let mut cx = LayoutInputCx {
             dom: &self.dom,
             styles: &styles,
+            pseudo_styles: &self.pseudo_styles,
             text: &mut self.text,
             viewport_w: self.viewport.0,
             viewport_h: self.viewport.1,
@@ -571,44 +595,6 @@ impl Document {
             details_open: &self.details_open,
         };
         let mut result = layout::layout_document(&mut cx);
-        // ::before/::after pseudo paragraphs. Text layouts are built at scale
-        // 1.0: scene units are CSS px (the backend scales by the device DPR).
-        let pseudo_pairs: Vec<(NodeId, Pseudo)> = self.pseudo_styles.keys().copied().collect();
-        for (node, pseudo) in pseudo_pairs {
-            let pstyle = self.pseudo_styles[&(node, pseudo)].clone();
-            let Some(content) = pstyle.content.clone() else {
-                continue;
-            };
-            if content.trim().is_empty() {
-                continue;
-            }
-            let Some(&geom) = result.geometry.get(&node) else {
-                continue;
-            };
-            let w = geom.w - pstyle.padding[3].resolve(geom.w) - pstyle.padding[1].resolve(geom.w);
-            let tlayout = self
-                .text
-                .build_layout(&content, &pstyle, 1.0, Some(w.max(1.0)));
-            let pos = match pseudo {
-                Pseudo::Before => (
-                    geom.x + pstyle.padding[3].resolve(geom.w),
-                    geom.y + pstyle.padding[0].resolve(geom.w),
-                ),
-                _ => {
-                    let h = tlayout.height();
-                    (
-                        geom.x + pstyle.padding[3].resolve(geom.w),
-                        geom.y + geom.h - pstyle.padding[2].resolve(geom.w) - h,
-                    )
-                }
-            };
-            result.paragraphs.push(ParagraphPaint {
-                owner: node,
-                layout: tlayout,
-                pos,
-                clamp: 0,
-            });
-        }
         // List markers: bullets / decimal numbers for <li> items.
         let mut li_items: Vec<(NodeId, usize)> = Vec::new();
         for el in self.dom.descendants(self.dom.document) {
@@ -658,6 +644,7 @@ impl Document {
                 layout: mlayout,
                 pos,
                 clamp: 0,
+                pseudo: None,
             });
         }
         // Form-control text layouts: values (or placeholders) for text-like
@@ -721,6 +708,20 @@ impl Document {
         }
         self.layout = Some(result);
         self.dirty_layout = false;
+    }
+
+    /// Read-only view of the last layout (debugging tools).
+    pub fn render_debug_layout(&self) -> &crate::layout::LayoutResult {
+        self.layout.as_ref().expect("layout (call render first)")
+    }
+
+    /// Computed pseudo-element styles (debugging tools).
+    pub fn pseudo_style_of(
+        &self,
+        node: NodeId,
+        pseudo: crate::css::Pseudo,
+    ) -> Option<&crate::style::ComputedStyle> {
+        self.pseudo_styles.get(&(node, pseudo))
     }
 
     /// Render the current frame into a Vello scene. Records hit boxes.
@@ -825,6 +826,15 @@ impl Document {
         before != target || self.dirty_style
     }
 
+    /// The pointer left the window / a finger lifted: clear the `:hover`
+    /// chain. Touch devices have no persistent hover — without this, the
+    /// last-touched element stayed "hovered" forever after a tap.
+    pub fn pointer_leave(&mut self) -> bool {
+        self.update_hover(None);
+        self.last_hover = None;
+        self.dirty_style
+    }
+
     pub fn pointer_down(&mut self, x: f32, y: f32) {
         if let Some(t) = self.hit_test(x, y) {
             let mut chain: Vec<NodeId> = vec![t];
@@ -896,6 +906,49 @@ impl Document {
                 self.set_focus_inner(t, false);
             }
             let tag = self.dom.node(t).tag().to_string();
+            // A tap anywhere inside a <label> toggles the label's input —
+            // the common `<label><input style="display:none">…` pattern has
+            // no hit box on the input itself (hidden nodes never get one),
+            // so the click has to be forwarded from whatever was hit. The
+            // input's own hit path below is skipped for it (no double toggle).
+            if tag != "input" {
+                if let Some(input) = self.label_input_for(t) {
+                    let ity = self
+                        .dom
+                        .node(input)
+                        .element()
+                        .and_then(|e| e.attr("type"))
+                        .unwrap_or("text")
+                        .to_ascii_lowercase();
+                    match ity.as_str() {
+                        "checkbox" => {
+                            let st = self.states.entry(input).or_default();
+                            st.checked = !st.checked;
+                            self.dirty_style = true;
+                        }
+                        "radio" => {
+                            for (&n, st) in self.states.iter_mut() {
+                                let is_same_group = self.dom.node(n).element().and_then(|e| {
+                                    e.attr("type").map(|t| t.eq_ignore_ascii_case("radio"))
+                                }) == Some(true)
+                                    && self.dom.node(n).element().and_then(|e| e.attr("name"))
+                                        == self
+                                            .dom
+                                            .node(input)
+                                            .element()
+                                            .and_then(|e| e.attr("name"));
+                                if n == input && is_same_group {
+                                    st.checked = true;
+                                } else if is_same_group {
+                                    st.checked = false;
+                                }
+                            }
+                            self.dirty_style = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             // <summary> toggles its <details>.
             if tag == "summary" {
                 if let Some(details) = self
@@ -970,6 +1023,36 @@ impl Document {
             self.dirty_style = true;
         }
         events
+    }
+
+    /// The form control a label forwards its clicks to: the first input
+    /// descendant of the label, or the `for=`-referenced element when ids are
+    /// wired that way.
+    fn label_input_for(&self, label: NodeId) -> Option<NodeId> {
+        if self.dom.node(label).tag() != "label" {
+            // Inside a label? Walk up to it.
+            let anc = self
+                .dom
+                .ancestors(label)
+                .find(|a| self.dom.node(*a).tag() == "label")?;
+            return self.label_input_for(anc);
+        }
+        if let Some(for_id) = self.dom.node(label).element().and_then(|e| e.attr("for")) {
+            let target = self.dom.descendants(self.dom.document).find(|n| {
+                self.dom
+                    .node(*n)
+                    .element()
+                    .and_then(|e| e.id())
+                    .map(|i| i == for_id)
+                    .unwrap_or(false)
+            });
+            if target.is_some() {
+                return target;
+            }
+        }
+        self.dom
+            .descendants(label)
+            .find(|n| self.dom.node(*n).tag() == "input")
     }
 
     fn open_select_popup(&mut self, select: NodeId) {
@@ -1230,69 +1313,91 @@ impl Document {
         }
     }
 
-    /// Wheel/trackpad scroll at (x, y) by (dx, dy) in px.
+    /// Wheel/trackpad/touch-drag scroll at (x, y) by (dx, dy) in px. Positive
+    /// dy scrolls the content up (scrollTop grows), matching browsers. The
+    /// innermost scrollable container under (x, y) wins; the page root (which
+    /// scrolls as a page despite `overflow: visible`) is the last candidate.
     pub fn scroll(&mut self, x: f32, y: f32, dx: f32, dy: f32) -> bool {
+        let root = self
+            .dom
+            .element_children(self.dom.document)
+            .next()
+            .unwrap_or(self.dom.document);
         let mut target = self.hit_test(x, y);
         // Walk up from the hit to find the innermost scrollable.
-        while let Some(t) = target {
-            let scrollable = self
-                .styles
-                .get(&t)
-                .map(|s| {
-                    matches!(
-                        s.overflow_y,
-                        crate::style::Overflow::Scroll | crate::style::Overflow::Auto
-                    )
-                })
-                .unwrap_or(false);
+        loop {
+            let Some(t) = target else {
+                break;
+            };
+            let is_root = t == root;
+            let scrollable = is_root
+                || self
+                    .styles
+                    .get(&t)
+                    .map(|s| {
+                        matches!(
+                            s.overflow_x,
+                            crate::style::Overflow::Scroll | crate::style::Overflow::Auto
+                        ) || matches!(
+                            s.overflow_y,
+                            crate::style::Overflow::Scroll | crate::style::Overflow::Auto
+                        )
+                    })
+                    .unwrap_or(false);
             if scrollable {
-                let content = self
-                    .layout
-                    .as_ref()
-                    .and_then(|l| l.scroll_content.get(&t))
-                    .copied()
-                    .unwrap_or((0.0, 0.0));
-                let box_h = self
-                    .layout
-                    .as_ref()
-                    .and_then(|l| l.geometry.get(&t))
-                    .map(|g| g.h)
-                    .unwrap_or(0.0);
-                let max = (content.1 - box_h).max(0.0);
-                let cur = self.scroll_offsets.entry(t).or_insert((0.0, 0.0));
-                let old = cur.1;
-                cur.1 = (cur.1 + dy).clamp(0.0, max);
-                cur.0 = (cur.0 + dx).max(0.0);
-                let moved = cur.1 != old;
-                if moved {
-                    // Scroll changes pixels only — repaint, no restyle/relayout.
-                    self.dirty_paint = true;
-                }
-                return moved;
+                return self.scroll_node(t, dx, dy);
             }
             target = self.dom.parent(t);
         }
         false
     }
 
-    pub fn scroll_root(&mut self, dy: f32) -> bool {
+    /// Scroll the page root (dx, dy).
+    pub fn scroll_root(&mut self, dx: f32, dy: f32) -> bool {
         let root = self
             .dom
             .element_children(self.dom.document)
             .next()
             .unwrap_or(self.dom.document);
-        let content = self
+        self.scroll_node(root, dx, dy)
+    }
+
+    fn scroll_node(&mut self, node: NodeId, dx: f32, dy: f32) -> bool {
+        let is_root = {
+            let root = self
+                .dom
+                .element_children(self.dom.document)
+                .next()
+                .unwrap_or(self.dom.document);
+            node == root
+        };
+        let (content_w, content_h) = if is_root {
+            self.layout
+                .as_ref()
+                .map(|l| (l.root_content_width, l.root_content_height))
+                .unwrap_or((0.0, 0.0))
+        } else {
+            self.layout
+                .as_ref()
+                .and_then(|l| l.scroll_content.get(&node))
+                .copied()
+                .unwrap_or((0.0, 0.0))
+        };
+        let (box_w, box_h) = self
             .layout
             .as_ref()
-            .map(|l| l.root_content_height)
-            .unwrap_or(0.0);
-        let box_h = self.viewport.1;
-        let max = (content - box_h).max(0.0);
-        let cur = self.scroll_offsets.entry(root).or_insert((0.0, 0.0));
-        let old = cur.1;
-        cur.1 = (cur.1 + dy).clamp(0.0, max);
-        let moved = cur.1 != old;
+            .and_then(|l| l.geometry.get(&node))
+            .map(|g| (g.w, g.h))
+            .unwrap_or((0.0, 0.0));
+        let max_y = (content_h - box_h).max(0.0);
+        let max_x = (content_w - box_w).max(0.0);
+        let cur = self.scroll_offsets.entry(node).or_insert((0.0, 0.0));
+        let old = (cur.0, cur.1);
+        cur.1 = (cur.1 + dy).clamp(0.0, max_y);
+        cur.0 = (cur.0 + dx).clamp(0.0, max_x);
+        let moved = (cur.0, cur.1) != old;
         if moved {
+            // Scroll changes pixels only — repaint, no restyle/relayout.
             self.dirty_paint = true;
         }
         moved

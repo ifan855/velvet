@@ -94,7 +94,12 @@ fn render_to_png(doc: &mut Document, w: u32, h: u32) -> Vec<u8> {
     )
     .expect("vello renderer");
 
-    doc.tick(10.0); // settle entrance animations (they run 0.55-2.4s)
+    // Start the animation clock, then settle: a single tick at t=10 would
+    // START the entrance animations at that instant and evaluate them at
+    // elapsed 0 (fill-mode `both` pins the from-frame, opacity 0) — the
+    // committed goldens used to render the page without its animated card.
+    doc.tick(0.0);
+    doc.tick(10.0);
     let mut scene = vello::Scene::new();
     doc.render(&mut scene);
 

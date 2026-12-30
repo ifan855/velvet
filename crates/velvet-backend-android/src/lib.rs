@@ -111,8 +111,20 @@ mod android {
     const DRAG_SLOP_PX: f32 = 12.0;
 
     const LAUNCHER_HTML: &str = "demo/launcher.html";
-    /// Bundled demos selectable from the launcher page (`demo/<name>.html`).
-    const DEMOS: &[&str] = &["hero", "cards", "controls"];
+    /// Bundled pages selectable from the launcher page (`demo/<name>.html`).
+    /// The launcher tiles carry matching `id="demo-<name>"` attributes; the
+    /// menu must list every bundled page so nothing has to be opened blind.
+    const DEMOS: &[&str] = &[
+        "hero",
+        "cards",
+        "controls",
+        "01-aurora-hero",
+        "02-dashboard",
+        "03-storefront",
+        "04-forms",
+        "05-motion-lab",
+        "06-editorial",
+    ];
 
     fn load_asset(app: &AndroidApp, path: &str) -> Option<Vec<u8>> {
         let am = app.asset_manager();
@@ -1124,7 +1136,6 @@ mod android {
             // presents — and on a phone, no battery. While animations run (or
             // setup/placeholder phases are active) we pump at frame rate; a
             // pending delayed animation wakes us exactly when it starts.
-            let now = start.elapsed().as_secs_f64();
             let pump_timeout = if need_setup && !setup_gave_up && app.native_window().is_some() {
                 // Setup epoch in flight (fresh window, bounded retries with
                 // backoff): keep the loop moving.
@@ -1140,20 +1151,32 @@ mod android {
                 // thread. Events (input, lifecycle) wake the looper instantly
                 // regardless of this timeout; it only bounds the idle wait.
                 Some(Duration::from_millis(16))
-            } else if doc.as_ref().map(|d| d.is_busy()).unwrap_or(true) {
-                // Animation frame pump: target the configured frame interval
-                // (VELVET_MAX_FPS, default 60) rather than every frame the GPU
-                // can manage — CSS animations gain nothing above that, the
-                // extra presents cost battery, and rapid-fire presents while
-                // the compositor resizes the surface (notification panel
-                // closing) can surface as racing-line tearing artifacts.
-                Some(Duration::from_secs_f64(velvet_core::frame_interval_secs()))
             } else {
-                match doc.as_ref().and_then(|d| d.next_wake(now)) {
-                    Some(t) => Some(Duration::from_secs_f64((t - now).clamp(0.004, 1.0))),
-                    None => None, // fully idle: block until the OS sends an event
+                // Evaluated at the CURRENT clock (not the last tick's): after
+                // a blocking wait the last-ticked clock is stale, and
+                // animations that came into flight meanwhile would read as
+                // "idle" — the loop would sleep until their END and they
+                // would jump to the final frame instead of playing.
+                let now = start.elapsed().as_secs_f64();
+                if doc.as_ref().map(|d| d.is_busy_at(now)).unwrap_or(true) {
+                    // Animation frame pump: target the configured frame
+                    // interval (VELVET_MAX_FPS, default 60) rather than every
+                    // frame the GPU can manage — CSS animations gain nothing
+                    // above that, the extra presents cost battery, and
+                    // rapid-fire presents while the compositor resizes the
+                    // surface (notification panel closing) can surface as
+                    // racing-line tearing artifacts.
+                    Some(Duration::from_secs_f64(velvet_core::frame_interval_secs()))
+                } else {
+                    match doc.as_ref().and_then(|d| d.next_wake(now)) {
+                        Some(t) => Some(Duration::from_secs_f64((t - now).clamp(0.004, 1.0))),
+                        None => None, // fully idle: block until the OS sends an event
+                    }
                 }
             };
+            // Fresh clock for this iteration's tick/input/render work (the
+            // pump above may have blocked for the whole frame interval).
+            let now = start.elapsed().as_secs_f64();
             let mut input_batch: Vec<(MotionAction, f32, f32)> = Vec::new();
             let mut back_pressed = false;
             app.poll_events(pump_timeout, |event| match event {
@@ -1509,7 +1532,6 @@ mod android {
                             doc.pointer_down(x, y);
                         }
                         MotionAction::Move | MotionAction::HoverMove => {
-                            doc.pointer_move(x, y);
                             if finger_down {
                                 let dx = x - last_pos.0;
                                 let dy = y - last_pos.1;
@@ -1517,27 +1539,36 @@ mod android {
                                 drag_accum.0 += dx;
                                 drag_accum.1 += dy;
                                 drag_total += dx.abs() + dy.abs();
+                                // Within the slop the finger is still a press:
+                                // hover follows it. Past the slop it is a drag:
+                                // hover must NOT move across the content (a
+                                // moving finger used to restyle — and fully
+                                // re-layout — the document on every 120 Hz
+                                // touch sample, the bulk of the scroll jank).
+                                if !dragging && drag_total <= DRAG_SLOP_PX {
+                                    doc.pointer_move(x, y);
+                                }
                                 if drag_total > DRAG_SLOP_PX {
                                     dragging = true;
-                                    // Touch scrolling like a browser: the
-                                    // innermost scrollable container under the
-                                    // finger scrolls; a plain page falls back
-                                    // to the root viewport scroll (without the
-                                    // fallback, dragging over ordinary content
-                                    // did nothing at all).
+                                    // The innermost scrollable container under
+                                    // the finger scrolls; the engine falls back
+                                    // to the root viewport scroll by itself.
                                     let dx = -drag_accum.0;
                                     let dy = -drag_accum.1;
-                                    if !doc.scroll(x, y, dx, dy) {
-                                        doc.scroll_root(dy);
-                                    }
+                                    doc.scroll(x, y, dx, dy);
                                     drag_accum = (0.0, 0.0);
                                 }
+                            } else {
+                                doc.pointer_move(x, y);
                             }
                         }
                         MotionAction::Up | MotionAction::Cancel => {
-                            doc.pointer_move(x, y);
                             let events = doc.pointer_up(x, y);
                             finger_down = false;
+                            // Touch devices have no persistent hover: a lifted
+                            // finger must not leave the tapped element styled
+                            // as :hover forever.
+                            doc.pointer_leave();
                             if !dragging {
                                 for ev in events {
                                     if let UiEvent::Click { node, .. } = ev {

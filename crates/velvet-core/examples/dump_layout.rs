@@ -12,6 +12,29 @@ fn main() {
     let path = args.first().expect("page.html");
     let w: f32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(360.0);
     let h: f32 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(780.0);
+    // Optional "--tap x,y" / "--hover x,y" after the size args.
+    let mut tap: Option<(f32, f32)> = None;
+    let mut hover: Option<(f32, f32)> = None;
+    let mut no_settle = false;
+    let mut i = 3;
+    while i < args.len() {
+        if args[i] == "--tap" {
+            let v = args[i + 1].clone();
+            let (x, y) = v.split_once(',').unwrap();
+            tap = Some((x.parse().unwrap(), y.parse().unwrap()));
+            i += 2;
+        } else if args[i] == "--hover" {
+            let v = args[i + 1].clone();
+            let (x, y) = v.split_once(',').unwrap();
+            hover = Some((x.parse().unwrap(), y.parse().unwrap()));
+            i += 2;
+        } else if args[i] == "--no-settle" {
+            no_settle = true;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
 
     let mut doc = Document::new();
     for weight in [400usize, 500, 600, 700] {
@@ -37,6 +60,72 @@ fn main() {
     doc.render(&mut vello::Scene::new()); // force cascade + layout
 
     println!("== viewport {}x{}", w, h);
+    for n in doc.dom.descendants(doc.dom.document) {
+        if let Some(e) = doc.dom.node(n).element() {
+            let cls = e.attr("class").unwrap_or("").to_string();
+            if cls.contains("box") || cls.contains("pill") {
+                let st = doc.effective_styles().get(&n).cloned();
+                if let Some(st) = st {
+                    println!(
+                        "  {} transform={:?} opacity={}",
+                        cls, st.transform, st.opacity
+                    );
+                }
+            }
+        }
+    }
+    {
+        println!("== pseudo boxes:");
+        let layout = doc.render_debug_layout();
+        for ((n, p), g) in layout.pseudo_geometry.iter() {
+            let cls = doc
+                .dom
+                .node(*n)
+                .element()
+                .and_then(|e| e.attr("class"))
+                .unwrap_or("")
+                .to_string();
+            let content = doc
+                .pseudo_style_of(*n, *p)
+                .and_then(|s| s.content.clone())
+                .unwrap_or_default();
+            let info = doc
+                .pseudo_style_of(*n, *p)
+                .map(|s| {
+                    let layers: Vec<String> = s
+                        .background
+                        .iter()
+                        .map(|l| {
+                            format!(
+                                "color={:?} image={}",
+                                l.color.map(|c| (
+                                    (c.components[0] * 255.0) as u8,
+                                    (c.components[1] * 255.0) as u8,
+                                    (c.components[2] * 255.0) as u8
+                                )),
+                                l.image.is_some()
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "radius={:?} display={:?} layers=[{}]",
+                        s.radius[0],
+                        s.display,
+                        layers.join(", ")
+                    )
+                })
+                .unwrap_or_default();
+            println!(
+                "  pseudo {:?} {}.{}  {:?}  content={:?} {}",
+                p,
+                doc.dom.node(*n).tag(),
+                cls,
+                (g.x, g.y, g.w, g.h),
+                content,
+                info
+            );
+        }
+    }
     if styles {
         println!("== styles:");
         for n in doc.dom.descendants(doc.dom.document) {

@@ -248,6 +248,8 @@ pub fn run_window_with_events(
     let mut finger_pos: Option<(f32, f32)> = None;
     let mut finger_dragging = false;
     let mut finger_drag_total = 0.0f32;
+    // Last mouse position, for wheel hit-testing (nested scroll containers).
+    let mut mouse_pos = (0.0f32, 0.0f32);
 
     'main: loop {
         let now = start.elapsed().as_secs_f64();
@@ -265,6 +267,7 @@ pub fn run_window_with_events(
                     }
                 }
                 sdl3::event::Event::MouseMotion { x, y, .. } => {
+                    mouse_pos = (x, y);
                     doc.pointer_move(x, y);
                     update_cursor(&doc, x, y);
                 }
@@ -287,22 +290,25 @@ pub fn run_window_with_events(
                 }
                 sdl3::event::Event::FingerMotion { x, y, .. } => {
                     let (px, py) = (x * size.0 as f32, y * size.1 as f32);
-                    doc.pointer_move(px, py);
                     if let Some((lx, ly)) = finger_pos {
                         let (dx, dy) = (px - lx, py - ly);
                         finger_drag_total += dx.abs() + dy.abs();
                         if finger_drag_total > finger_slop_px {
+                            // Touch scrolling like a browser: no hover while a
+                            // drag is in progress (a moving finger must not
+                            // restyle the document at 120 Hz — that was the
+                            // bulk of scroll-drag jank), and the drag scroll
+                            // goes to the innermost container or the page.
                             finger_dragging = true;
-                            if !doc.scroll(px, py, -dx, -dy) {
-                                doc.scroll_root(-dy);
-                            }
+                            doc.scroll(px, py, -dx, -dy);
+                        } else if !finger_dragging {
+                            doc.pointer_move(px, py);
                         }
                         finger_pos = Some((px, py));
                     }
                 }
                 sdl3::event::Event::FingerUp { x, y, .. } => {
                     let (px, py) = (x * size.0 as f32, y * size.1 as f32);
-                    doc.pointer_move(px, py);
                     finger_pos = None;
                     if finger_dragging {
                         // A scroll gesture releases without clicking.
@@ -311,14 +317,18 @@ pub fn run_window_with_events(
                         let events = doc.pointer_up(px, py);
                         on_frame(&mut doc, &events, now - last_frame);
                     }
+                    // Touch devices have no persistent hover: clear it so
+                    // tapped elements don't stay :hover-styled forever.
+                    doc.pointer_leave();
                     finger_dragging = false;
                     finger_drag_total = 0.0;
                 }
                 sdl3::event::Event::MouseWheel { x, y, .. } => {
-                    let px = y as f32 * 40.0;
-                    let px_x = x as f32 * 40.0;
-                    let _ = doc.scroll(-1.0, -1.0, px_x, px);
-                    let _ = doc.scroll_root(px);
+                    // Wheel forward (y > 0) scrolls UP the page: scrollTop
+                    // decreases. The scroll target is the innermost scrollable
+                    // under the cursor (or the page root).
+                    let (mx, my) = mouse_pos;
+                    let _ = doc.scroll(mx, my, -x as f32 * 40.0, -y as f32 * 40.0);
                 }
                 sdl3::event::Event::TextInput { text, .. } => {
                     for ch in text.chars() {

@@ -49,6 +49,7 @@ before/after-change rules), the compositor road-map, and the embedder API.
 cargo run -p velvet --bin velvet-demo hero
 cargo run -p velvet --bin velvet-demo cards
 cargo run -p velvet --bin velvet-demo controls
+cargo run -p velvet --bin velvet-demo 04-forms          # any bundled page
 ```
 
 ## Android (zero Java, zero Gradle)
@@ -73,8 +74,9 @@ Touch input maps to pointer events with mobile-style tap-hover emulation;
 dragging scrolls; demo content and fonts load from APK assets via the NDK
 AssetManager.
 
-The app opens on an engine-rendered **launcher page** listing the bundled
-demos (Hero / Cards / Controls); Back returns to the launcher. `.html` files
+The app opens on an engine-rendered **launcher page** listing every bundled
+page (Hero, Cards, Controls and the six velvet test pages); Back returns to
+the launcher. `.html` files
 can be opened into the app from any file manager — the manifest registers
 `VIEW`/`SEND` handlers for `text/html`, so "Open with velvet" or Share →
 velvet loads the document (the `content://` URI is read through the platform

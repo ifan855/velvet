@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<!-- ============================================================
+     velvet test page · AURORA HERO · theme: dark
+     stresses: oklch palette · layered radial + linear gradients ·
+     conic sweep · backdrop-filter glass · box-shadow + inset ·
+     @keyframes entrance with per-child delay · infinite drift ·
+     transition on :hover/:active · ::before / ::after content ·
+     calc()/clamp() · auto-fit grid · sticky · reduced-motion
+     ============================================================ -->
+<html>
+<head>
+<style>
+  :root {
+    --ink:      oklch(0.97 0.006 260);
+    --muted:    oklch(0.75 0.022 260);
+    --faint:    oklch(0.60 0.024 260);
+    --violet:   oklch(0.72 0.19 300);
+    --cyan:     oklch(0.83 0.13 200);
+    --pink:     oklch(0.79 0.17 355);
+    --glass:    oklch(0.99 0.01 260 / 7%);
+    --glass-2:  oklch(0.99 0.01 260 / 11%);
+    --line:     oklch(0.99 0.02 260 / 15%);
+    --pad:      clamp(22px, 3.6vw, 54px);
+  }
+  * { box-sizing: border-box; }
+
+  body {
+    position: relative;
+    min-height: 100dvh;
+    margin: 0;
+    padding: 26px var(--pad) 54px;
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+    font-family: Inter, sans-serif;
+    color: var(--ink);
+    background:
+      radial-gradient(circle at 14% 6%,  oklch(0.52 0.15 300 / 34%), oklch(0.52 0.15 300 / 0%) 46%),
+      radial-gradient(circle at 92% 78%, oklch(0.55 0.13 205 / 30%), oklch(0.55 0.13 205 / 0%) 50%),
+      linear-gradient(158deg, oklch(0.15 0.03 275), oklch(0.19 0.05 300) 46%, oklch(0.13 0.03 220));
+  }
+
+  /* ---------- drifting light sources (compositor-only: transform + opacity) ---------- */
+  .glow {
+    position: absolute;
+    width: 46vmax;
+    height: 46vmax;
+    border-radius: 50%;
+    opacity: 0.55;
+    pointer-events: none;
+    animation: drift 14s ease-in-out infinite alternate;
+  }
+  .glow.a {
+    left: -12vmax; top: -16vmax;
+    background: radial-gradient(circle, oklch(0.66 0.2 300 / 55%), oklch(0.66 0.2 300 / 0%) 68%);
+  }
+  .glow.b {
+    right: -14vmax; top: 26vmax;
+    background: radial-gradient(circle, oklch(0.72 0.16 195 / 46%), oklch(0.72 0.16 195 / 0%) 66%);
+    animation-duration: 19s;
+    animation-delay: -6s;
+  }
+  .glow.c {
+    left: 30%; bottom: -22vmax;
+    background: conic-gradient(from 210deg at 50% 50%, oklch(0.7 0.18 350 / 34%), oklch(0.7 0.18 260 / 10%), oklch(0.7 0.18 350 / 34%));
+    animation-duration: 26s;
+    animation-direction: alternate-reverse;
+  }
+  @keyframes drift {
+    from { transform: translate(0px, 0px) scale(1);     opacity: 0.42; }
+    55%  { transform: translate(4vmax, -2.4vmax) scale(1.08); opacity: 0.62; }
+    to   { transform: translate(-2vmax, 3vmax) scale(1.16); opacity: 0.5;  }
+  }
+
+  /* ---------- nav ---------- */
+  nav {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 22px;
+    padding: 12px 16px;
+    border-radius: 18px;
+    background: var(--glass);
+    border: 1px solid var(--line);
+    backdrop-filter: blur(18px);
+    animation: fade-down 0.6s ease-out both;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-size: 16px; font-weight: 700; letter-spacing: -0.4px; }
+  .mdot {
+    width: 11px; height: 11px;
+    border-radius: 4px;
+    transform: rotate(45deg);
+    background: linear-gradient(140deg, var(--violet), var(--pink));
+    box-shadow: 0 0 14px oklch(0.72 0.19 300 / 60%);
+  }
+  .links { display: flex; gap: 4px; margin-left: 8px; }
+  .link {
+    position: relative;
+    padding: 7px 12px;
+    border-radius: 10px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--muted);
+    cursor: pointer;
+    transition: color 0.2s ease, background-color 0.2s ease;
+  }
+  .link .ul {
+    position: absolute;
+    left: 12px; right: 12px; bottom: 3px;
+    height: 2px;
+    border-radius: 2px;
+    background: linear-gradient(90deg, var(--cyan), var(--violet));
+    transform: scaleX(0);
+    transform-origin: left;
+    transition: transform 0.28s cubic-bezier(0.2, 0.9, 0.2, 1);
+  }
+  .link:hover { color: var(--ink); background: oklch(0.99 0.01 260 / 6%); }
+  .link:hover .ul { transform: scaleX(1); }
+  .link:active { transform: scale(0.97); }
+  .nav-cta {
+    margin-left: auto;
+    padding: 9px 18px;
+    border-radius: 11px;
+    font-size: 13px;
+    font-weight: 600;
+    color: oklch(0.17 0.04 290);
+    background: linear-gradient(135deg, oklch(0.9 0.06 200), var(--cyan));
+    box-shadow: 0 6px 18px oklch(0.83 0.13 200 / 28%);
+    cursor: pointer;
+    transition: transform 0.2s ease, box-shadow 0.2s ease;
+  }
+  .nav-cta:hover { transform: translateY(-2px); box-shadow: 0 12px 26px oklch(0.83 0.13 200 / 42%); }
+  .nav-cta:active { transform: scale(0.96); }
+
+  /* ---------- hero ---------- */
+  main {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 20px;
+    text-align: center;
+    padding: 10px 0 0;
+  }
+  .badge {
+    display: inline-block;
+    padding: 7px 16px;
+    border-radius: 999px;
+    background: var(--glass);
+    border: 1px solid var(--line);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 2.2px;
+    text-transform: uppercase;
+    color: var(--muted);
+    animation: rise 0.7s ease-out both;
+  }
+  .badge .bdot {
+    display: inline-block;
+    width: 7px; height: 7px;
+    margin-right: 9px;
+    border-radius: 50%;
+    vertical-align: 2px;
+    background: var(--pink);
+    box-shadow: 0 0 12px oklch(0.79 0.17 355 / 70%);
+  }
+  h1 {
+    margin: 0;
+    max-width: 20ch;
+    font-size: clamp(40px, 7.6vw, 78px);
+    font-weight: 700;
+    line-height: 0.98;
+    letter-spacing: -2.4px;
+    text-shadow: 0 18px 60px oklch(0 0 0 / 45%);
+    animation: rise 0.8s ease-out 0.06s both;
+  }
+  h1 .g1 { color: oklch(0.99 0.005 260); }
+  h1 .g2 { color: var(--cyan); }
+  h1 .g3 { color: var(--violet); }
+  h1 .g4 { color: var(--pink); }
+  .lead {
+    margin: 0;
+    max-width: 58ch;
+    font-size: clamp(14px, 1.5vw, 16.5px);
+    line-height: 1.65;
+    color: var(--muted);
+    text-align: center;
+    animation: rise 0.8s ease-out 0.14s both;
+  }
+  .cta-row { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; animation: rise 0.8s ease-out 0.22s both; }
+  .btn {
+    padding: 14px 26px;
+    border-radius: 14px;
+    font-size: 14.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 0.22s cubic-bezier(0.2, 0.9, 0.2, 1), box-shadow 0.22s ease, background-color 0.22s ease;
+  }
+  .btn.primary {
+    color: oklch(0.16 0.05 300);
+    background: linear-gradient(135deg, oklch(0.88 0.12 320), var(--violet));
+    box-shadow: 0 12px 34px oklch(0.72 0.19 300 / 38%), inset 0 1px 0 oklch(1 0 0 / 40%);
+  }
+  .btn.primary:hover { transform: translateY(-3px); box-shadow: 0 20px 44px oklch(0.72 0.19 300 / 52%), inset 0 1px 0 oklch(1 0 0 / 50%); }
+  .btn.ghost {
+    color: var(--ink);
+    background: var(--glass);
+    border: 1px solid var(--line);
+    backdrop-filter: blur(14px);
+  }
+  .btn.ghost:hover { background: var(--glass-2); transform: translateY(-3px); }
+  .btn:active { transform: scale(0.97); }
+
+  /* ---------- glass spec card ---------- */
+  .card {
+    position: relative;
+    width: 100%;
+    max-width: 780px;
+    margin-top: 4px;
+    padding: 24px 26px 22px;
+    border-radius: 26px;
+    background: var(--glass);
+    border: 1px solid var(--line);
+    box-shadow: 0 34px 90px oklch(0 0 0 / 48%), inset 0 1px 0 oklch(1 0 0 / 12%);
+    backdrop-filter: blur(26px);
+    text-align: left;
+    animation: rise 0.9s ease-out 0.3s both;
+  }
+  .hair {
+    position: absolute;
+    left: 26px; right: 26px; top: 0;
+    height: 1px;
+    background: linear-gradient(90deg, oklch(1 0 0 / 0%), oklch(1 0 0 / 55%), oklch(1 0 0 / 0%));
+  }
+  .card-head { display: flex; align-items: center; gap: 10px; }
+  .card-head .title { font-size: 15px; font-weight: 700; letter-spacing: -0.2px; }
+  .card-head .tag {
+    margin-left: auto;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 1.4px;
+    text-transform: uppercase;
+    color: var(--cyan);
+    background: oklch(0.83 0.13 200 / 12%);
+    border: 1px solid oklch(0.83 0.13 200 / 26%);
+  }
+  .pulse {
+    width: 9px; height: 9px;
+    border-radius: 50%;
+    background: var(--pink);
+    box-shadow: 0 0 0 0 oklch(0.79 0.17 355 / 55%);
+    animation: pulse 2.2s ease-out infinite;
+  }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0px oklch(0.79 0.17 355 / 55%); }
+    70%  { box-shadow: 0 0 0 12px oklch(0.79 0.17 355 / 0%); }
+    100% { box-shadow: 0 0 0 0px oklch(0.79 0.17 355 / 0%); }
+  }
+  .pipe {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 18px 0 4px;
+  }
+  .stage {
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: oklch(0.99 0.01 260 / 6%);
+    border: 1px solid oklch(0.99 0.02 260 / 10%);
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--muted);
+    cursor: pointer;
+    transition: transform 0.24s ease, background-color 0.24s ease, color 0.24s ease;
+  }
+  .stage:hover { transform: translateY(-3px); background: oklch(0.99 0.01 260 / 12%); color: var(--ink); }
+  .stage.hot {
+    color: oklch(0.16 0.05 300);
+    background: linear-gradient(135deg, var(--violet), var(--pink));
+    border-color: transparent;
+  }
+  .arr { font-size: 13px; color: oklch(0.55 0.02 260); }
+  .desc {
+    margin: 14px 0 0;
+    font-size: 13.5px;
+    line-height: 1.7;
+    color: var(--muted);
+    max-width: 62ch;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+    gap: 12px;
+    margin-top: 20px;
+    padding-top: 18px;
+    border-top: 1px solid oklch(0.99 0.02 260 / 10%);
+  }
+  .stat { display: flex; flex-direction: column; gap: 4px; padding: 0 4px; }
+  .stat b {
+    font-size: 30px;
+    font-weight: 700;
+    letter-spacing: -1.2px;
+    font-variant-numeric: tabular-nums;
+    color: oklch(0.99 0.005 260);
+  }
+  .stat b i { font-style: normal; font-size: 15px; font-weight: 600; color: var(--faint); }
+  .stat span { font-size: 11.5px; letter-spacing: 1.2px; text-transform: uppercase; color: var(--faint); }
+  .bar {
+    height: 5px;
+    margin-top: 8px;
+    border-radius: 999px;
+    background: oklch(0.99 0.01 260 / 8%);
+    overflow: hidden;
+  }
+  .bar > u {
+    display: block;
+    height: 100%;
+    width: 72%;
+    border-radius: 999px;
+    transform-origin: left;
+    background: linear-gradient(90deg, var(--cyan), var(--violet));
+    animation: grow 1.6s cubic-bezier(0.16, 1, 0.3, 1) 0.5s both;
+  }
+  .bar.w86 > u { width: 86%; }
+  .bar.w62 > u { width: 62%; }
+  .bar.w100 > u { width: 100%; }
+  .bar.b2 > u { background: linear-gradient(90deg, var(--violet), var(--pink)); animation-delay: 0.66s; }
+  .bar.b3 > u { background: linear-gradient(90deg, oklch(0.8 0.15 160), var(--cyan)); animation-delay: 0.82s; }
+  @keyframes grow { from { transform: scaleX(0); } to { transform: scaleX(1); } }
+
+  footer {
+    position: relative;
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    justify-content: center;
+    animation: rise 1s ease-out 0.42s both;
+  }
+  .chip {
+    padding: 8px 14px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--faint);
+    background: oklch(0.99 0.01 260 / 4%);
+    border: 1px solid oklch(0.99 0.02 260 / 10%);
+    cursor: pointer;
+    transition: color 0.2s ease, background-color 0.2s ease, transform 0.2s ease;
+  }
+  .chip:hover { color: var(--ink); background: oklch(0.99 0.01 260 / 12%); transform: translateY(-2px); }
+
+  @keyframes rise {
+    from { transform: translateY(20px); opacity: 0; }
+    to   { transform: translateY(0px);  opacity: 1; }
+  }
+  @keyframes fade-down {
+    from { transform: translateY(-14px); opacity: 0; }
+    to   { transform: translateY(0px);   opacity: 1; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .glow, .pulse, .stat b { animation: none; }
+    .badge, h1, .lead, .cta-row, .card, footer, nav { animation: none; }
+    .bar > u { animation: none; }
+    .btn, .link, .chip, .stage { transition: none; }
+  }
+  @media (max-width: 640px) {
+    nav .links { display: none; }
+    h1 { letter-spacing: -1.4px; }
+  }
+</style>
+</head>
+<body>
+  <span class="glow a"></span>
+  <span class="glow b"></span>
+  <span class="glow c"></span>
+
+  <nav>
+    <span class="brand"><span class="mdot"></span>velvet</span>
+    <span class="links">
+      <span class="link">Engine<span class="ul"></span></span>
+      <span class="link">Layout<span class="ul"></span></span>
+      <span class="link">Paint<span class="ul"></span></span>
+      <span class="link">Motion<span class="ul"></span></span>
+    </span>
+    <span class="nav-cta">Open a page</span>
+  </nav>
+
+  <main>
+    <span class="badge"><span class="bdot"></span>SDL3 · Rust · Vello · zero JavaScript</span>
+    <h1><span class="g1">App UI,</span> <span class="g2">rendered</span> <span class="g3">with</span> <span class="g4">CSS.</span></h1>
+    <p class="lead">
+      Velvet is an embeddable HTML/CSS engine built as a GUI toolkit: html5ever parses,
+      Servo's cascade styles it, taffy lays it out, parley shapes the text and Vello
+      paints every pixel on the GPU.
+    </p>
+    <div class="cta-row">
+      <span class="btn primary">Hover &amp; press me</span>
+      <span class="btn ghost">Every interaction is :hover / :active / :checked</span>
+    </div>
+
+    <div class="card">
+      <span class="hair"></span>
+      <div class="card-head">
+        <span class="pulse"></span>
+        <span class="title">Pipeline</span>
+        <span class="tag">v0.2</span>
+      </div>
+
+      <div class="pipe">
+        <span class="stage">html5ever</span>
+        <span class="arr">»</span>
+        <span class="stage">cascade + layers</span>
+        <span class="arr">»</span>
+        <span class="stage">taffy flex / grid</span>
+        <span class="arr">»</span>
+        <span class="stage">parley text</span>
+        <span class="arr">»</span>
+        <span class="stage hot">Vello on wgpu</span>
+      </div>
+
+      <p class="desc">
+        This card is glass: a translucent oklch fill, a hairline border, an inset top
+        highlight and a real backdrop-filter blur over the drifting glows behind it.
+        The bars below animate their width on the main thread — transform and opacity
+        stay on the compositor.
+      </p>
+
+      <div class="stats">
+        <div class="stat">
+          <b>120<i>fps</i></b>
+          <span>Compositor</span>
+          <div class="bar w86"><u></u></div>
+        </div>
+        <div class="stat">
+          <b>4<i>ms</i></b>
+          <span>Layout / 1k nodes</span>
+          <div class="bar b2 w62"><u></u></div>
+        </div>
+        <div class="stat">
+          <b>0<i>bytes</i></b>
+          <span>Of JavaScript</span>
+          <div class="bar b3 w100"><u></u></div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <footer>
+    <span class="chip">oklch wide-gamut</span>
+    <span class="chip">conic gradients</span>
+    <span class="chip">@keyframes</span>
+    <span class="chip">sticky + fixed</span>
+    <span class="chip">line-clamp</span>
+    <span class="chip">prefers-reduced-motion</span>
+  </footer>
+</body>
+</html>

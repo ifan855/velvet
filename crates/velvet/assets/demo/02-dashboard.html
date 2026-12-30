@@ -1,0 +1,652 @@
+<!DOCTYPE html>
+<!-- ============================================================
+     velvet test page · DASHBOARD · theme: dark
+     stresses: two-column grid app shell · position: sticky header
+     inside an overflow:auto scroll region (drag to scroll) ·
+     engine-drawn scrollbars · pure-CSS tab switching via
+     :checked + ~ combinators (no JS) · conic-gradient donut ·
+     bar chart animated with per-bar delay · custom toggle switch ·
+     accent-color range · select popup · progress · line-clamp
+     NOTE: clickable controls use opacity:0 overlay inputs because
+     velvet has no <label for> association and display:none nodes
+     are not hit-testable.
+     ============================================================ -->
+<html>
+<head>
+<style>
+  :root {
+    --ink:    oklch(0.96 0.006 255);
+    --muted:  oklch(0.72 0.02 255);
+    --faint:  oklch(0.56 0.02 255);
+    --bg:     oklch(0.14 0.016 260);
+    --panel:  oklch(0.19 0.018 258);
+    --panel-2:oklch(0.23 0.02 258);
+    --line:   oklch(0.98 0.01 255 / 9%);
+    --teal:   oklch(0.82 0.14 175);
+    --amber:  oklch(0.82 0.15 75);
+    --rose:   oklch(0.75 0.17 15);
+    --violet: oklch(0.72 0.17 300);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    font-family: Inter, sans-serif;
+    color: var(--ink);
+    background:
+      radial-gradient(circle at 80% -10%, oklch(0.5 0.12 200 / 22%), oklch(0.5 0.12 200 / 0%) 42%),
+      linear-gradient(160deg, oklch(0.12 0.014 260), oklch(0.17 0.02 250));
+  }
+  .app {
+    display: grid;
+    grid-template-columns: 218px 1fr;
+    min-height: 100dvh;
+  }
+
+  /* ---------- sidebar ---------- */
+  aside {
+    grid-column: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 22px 16px;
+    background: oklch(0.11 0.014 260 / 62%);
+    border-right: 1px solid var(--line);
+  }
+  .logo { display: flex; align-items: center; gap: 9px; font-size: 17px; font-weight: 700; letter-spacing: -0.5px; margin-bottom: 14px; }
+  .logo .lgd {
+    width: 12px; height: 12px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 32% 30%, oklch(0.95 0.05 175), var(--teal));
+    box-shadow: 0 0 14px oklch(0.82 0.14 175 / 55%);
+  }
+  .group { margin: 12px 0 6px; font-size: 10px; font-weight: 700; letter-spacing: 1.8px; text-transform: uppercase; color: oklch(0.45 0.02 255); }
+  .nav-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--muted);
+    cursor: pointer;
+    transition: background-color 0.2s ease, color 0.2s ease, transform 0.2s ease;
+  }
+  .nav-item .mk { font-size: 10px; color: oklch(0.45 0.02 255); }
+  .nav-item:hover { background: oklch(0.98 0.01 255 / 6%); color: var(--ink); transform: translateX(3px); }
+  .nav-item.on { background: oklch(0.82 0.14 175 / 14%); color: var(--teal); }
+  .nav-item.on .mk { color: var(--teal); }
+  .nav-item .count {
+    margin-left: auto;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    background: oklch(0.98 0.01 255 / 9%);
+    color: var(--faint);
+  }
+  .who {
+    margin-top: auto;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 12px;
+    border-radius: 14px;
+    background: oklch(0.98 0.01 255 / 5%);
+    border: 1px solid var(--line);
+  }
+  .avatar {
+    width: 32px; height: 32px;
+    border-radius: 50%;
+    background: conic-gradient(from 140deg, var(--teal), var(--violet), var(--rose), var(--teal));
+  }
+  .who b { display: block; font-size: 13px; font-weight: 600; }
+  .who span { display: block; font-size: 11.5px; color: var(--faint); }
+
+  /* ---------- main column with sticky bar + scroll region ---------- */
+  .main {
+    grid-column: 2;
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    overflow-y: auto;
+    max-height: 100dvh;
+    scrollbar-width: thin;
+    scrollbar-color: oklch(0.82 0.14 175 / 40%) oklch(0.98 0.01 255 / 4%);
+  }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 16px 24px;
+    background: oklch(0.13 0.016 260 / 72%);
+    backdrop-filter: blur(20px);
+    border-bottom: 1px solid var(--line);
+  }
+  .topbar h1 { margin: 0; font-size: 19px; font-weight: 700; letter-spacing: -0.5px; }
+  .search {
+    margin-left: auto;
+    width: 210px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--ink);
+    background: oklch(0.98 0.01 255 / 6%);
+    border: 1px solid var(--line);
+    outline: none;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+  .search::placeholder { color: oklch(0.5 0.02 255); }
+  .search:focus { border-color: var(--teal); box-shadow: 0 0 0 3px oklch(0.82 0.14 175 / 20%); }
+  .live {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 13px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    color: var(--rose);
+    background: oklch(0.75 0.17 15 / 12%);
+    border: 1px solid oklch(0.75 0.17 15 / 26%);
+  }
+  .live .ldot {
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: var(--rose);
+    animation: blink 1.6s ease-in-out infinite;
+  }
+  @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
+
+  .content { display: flex; flex-direction: column; gap: 18px; padding: 20px 24px 34px; }
+
+  /* ---------- pure-CSS tabs ---------- */
+  .tabset { position: relative; display: flex; flex-direction: column; gap: 18px; }
+  .strip {
+    display: flex;
+    gap: 6px;
+    padding: 5px;
+    border-radius: 14px;
+    background: oklch(0.98 0.01 255 / 5%);
+    border: 1px solid var(--line);
+  }
+  .pill {
+    flex: 1;
+    padding: 10px 0;
+    border-radius: 10px;
+    text-align: center;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--faint);
+    transition: color 0.24s ease, background-color 0.24s ease;
+  }
+  .hit {
+    position: absolute;
+    top: 0;
+    height: 44px;
+    margin: 0;
+    padding: 0;
+    appearance: none;
+    opacity: 0;
+    cursor: pointer;
+  }
+  .h1 { left: 5px;   right: 66.5%; }
+  .h2 { left: 33.5%; right: 33.5%; }
+  .h3 { left: 67%;   right: 5px; }
+  .h1:checked ~ .strip .p1,
+  .h2:checked ~ .strip .p2,
+  .h3:checked ~ .strip .p3 {
+    color: var(--ink);
+    background: var(--panel-2);
+    box-shadow: 0 2px 8px oklch(0 0 0 / 30%);
+  }
+  .panel { display: none; flex-direction: column; gap: 16px; animation: swap 0.4s ease-out both; }
+  .h1:checked ~ .panel.one,
+  .h2:checked ~ .panel.two,
+  .h3:checked ~ .panel.three { display: flex; }
+  @keyframes swap { from { opacity: 0; transform: translateY(10px); } to { opacity: 1; transform: translateY(0px); } }
+
+  /* ---------- cards ---------- */
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; }
+  .kpi {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 18px;
+    border-radius: 18px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    box-shadow: 0 12px 30px oklch(0 0 0 / 26%);
+    animation: pop 0.6s ease-out both;
+  }
+  .kpi:nth-child(2) { animation-delay: 0.08s; }
+  .kpi:nth-child(3) { animation-delay: 0.16s; }
+  .kpi:nth-child(4) { animation-delay: 0.24s; }
+  @keyframes pop { from { opacity: 0; transform: translateY(16px) scale(0.98); } to { opacity: 1; transform: translateY(0px) scale(1); } }
+  .kpi .k { font-size: 11px; font-weight: 600; letter-spacing: 1.4px; text-transform: uppercase; color: var(--faint); }
+  .kpi .v { font-size: 32px; font-weight: 700; letter-spacing: -1.4px; font-variant-numeric: tabular-nums; }
+  .delta { display: inline-flex; padding: 4px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 700; }
+  .delta.up { color: oklch(0.16 0.04 175); background: var(--teal); }
+  .delta.down { color: oklch(0.98 0.01 255); background: var(--rose); }
+  .spark {
+    display: flex;
+    align-items: flex-end;
+    gap: 3px;
+    height: 34px;
+    margin-top: 4px;
+  }
+  .spark > i {
+    flex: 1;
+    border-radius: 3px 3px 0 0;
+    background: linear-gradient(180deg, oklch(0.82 0.14 175 / 85%), oklch(0.82 0.14 175 / 18%));
+    animation: spike 0.9s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  @keyframes spike { from { transform: scaleY(0); } to { transform: scaleY(1); } }
+
+  /* ---------- donut ---------- */
+  .split { display: grid; grid-template-columns: minmax(0, 1fr) 250px; gap: 14px; }
+  .box {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding: 20px;
+    border-radius: 20px;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    box-shadow: 0 14px 34px oklch(0 0 0 / 26%);
+  }
+  .box h3 { margin: 0; font-size: 14px; font-weight: 700; }
+  .donut {
+    position: relative;
+    width: 152px;
+    height: 152px;
+    margin: 0 auto;
+    border-radius: 50%;
+    background: conic-gradient(
+      from -90deg,
+      var(--teal)   0deg 128deg,
+      var(--violet) 128deg 224deg,
+      var(--amber)  224deg 296deg,
+      var(--rose)   296deg 340deg,
+      oklch(0.3 0.02 255) 340deg 360deg
+    );
+    animation: spin-in 1.2s cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  @keyframes spin-in { from { transform: rotate(-70deg) scale(0.85); opacity: 0; } to { transform: rotate(0deg) scale(1); opacity: 1; } }
+  .donut .hole {
+    position: absolute;
+    inset: 26px;
+    border-radius: 50%;
+    background: var(--panel);
+    box-shadow: inset 0 4px 14px oklch(0 0 0 / 34%);
+  }
+  .donut b {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: -1px;
+    font-variant-numeric: tabular-nums;
+  }
+  .donut b s { font-size: 10.5px; font-weight: 600; letter-spacing: 1.4px; text-transform: uppercase; color: var(--faint); text-decoration-line: none; }
+  .legend { display: flex; flex-direction: column; gap: 9px; }
+  .legend div { display: flex; align-items: center; gap: 9px; font-size: 12.5px; color: var(--muted); }
+  .dot { width: 10px; height: 10px; border-radius: 3px; }
+  .legend em { margin-left: auto; font-style: normal; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--ink); }
+
+  /* ---------- bar chart ---------- */
+  .chart {
+    display: flex;
+    align-items: flex-end;
+    gap: 8px;
+    height: 132px;
+    padding-top: 10px;
+  }
+  .col { position: relative; flex: 1; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; }
+  .col > u {
+    display: block;
+    height: 40%;
+    height: var(--h, 40%);
+    transform-origin: bottom;
+    border-radius: 7px 7px 3px 3px;
+    background: linear-gradient(180deg, var(--violet), oklch(0.55 0.16 300 / 32%));
+    animation: rise-bar 1s cubic-bezier(0.16, 1, 0.3, 1) both;
+    transition: filter 0.2s ease, transform 0.2s ease;
+  }
+  .col:nth-child(1) > u { animation-delay: 0.05s; }
+  .col:nth-child(2) > u { animation-delay: 0.12s; }
+  .col:nth-child(3) > u { animation-delay: 0.19s; }
+  .col:nth-child(4) > u { animation-delay: 0.26s; }
+  .col:nth-child(5) > u { animation-delay: 0.33s; }
+  .col:nth-child(6) > u { animation-delay: 0.4s; }
+  .col:nth-child(7) > u { animation-delay: 0.47s; }
+  @keyframes rise-bar { from { transform: scaleY(0); opacity: 0; } to { transform: scaleY(1); opacity: 1; } }
+  .col:hover > u { transform: translateY(-4px); filter: brightness(1.25); }
+  .col s {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    padding: 4px 8px;
+    border-radius: 8px;
+    font-size: 11px;
+    font-weight: 700;
+    text-decoration-line: none;
+    white-space: pre;
+    color: var(--ink);
+    background: oklch(0.28 0.02 258);
+    border: 1px solid var(--line);
+    opacity: 0;
+    transform: translateX(-50%) translateY(6px);
+    transition: opacity 0.2s ease, transform 0.2s ease;
+    pointer-events: none;
+  }
+  .col:hover s { opacity: 1; transform: translateX(-50%) translateY(0px); }
+  .col span { margin-top: 7px; text-align: center; font-size: 10.5px; letter-spacing: 0.6px; text-transform: uppercase; color: oklch(0.48 0.02 255); }
+
+  /* ---------- scrollable activity log ---------- */
+  .log {
+    max-height: 208px;
+    overflow-y: auto;
+    border-radius: 16px;
+    border: 1px solid var(--line);
+    background: oklch(0.16 0.016 258 / 70%);
+    scrollbar-width: thin;
+    scrollbar-color: oklch(0.72 0.17 300 / 45%) oklch(0.98 0.01 255 / 3%);
+  }
+  .log h4 {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin: 0;
+    padding: 10px 16px;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 1.6px;
+    text-transform: uppercase;
+    color: var(--faint);
+    background: oklch(0.18 0.018 258 / 96%);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  .ev { display: flex; gap: 12px; padding: 12px 16px; border-bottom: 1px solid oklch(0.98 0.01 255 / 5%); transition: background-color 0.2s ease; }
+  .ev:hover { background: oklch(0.98 0.01 255 / 5%); }
+  .ev .bullet { width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; flex: 0 0 auto; }
+  .ev b { display: block; font-size: 13px; font-weight: 600; }
+  .ev p {
+    margin: 3px 0 0;
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--muted);
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+  }
+  .time { margin-left: auto; font-size: 11px; font-variant-numeric: tabular-nums; color: oklch(0.48 0.02 255); white-space: nowrap; }
+
+  /* ---------- settings rows in tab 3 ---------- */
+  .setting { display: flex; align-items: center; gap: 14px; padding: 14px 0; border-bottom: 1px solid oklch(0.98 0.01 255 / 6%); }
+  .setting b { font-size: 13.5px; font-weight: 600; }
+  .setting p { margin: 3px 0 0; font-size: 12px; color: var(--faint); }
+  .switch {
+    margin-left: auto;
+    width: 52px; height: 30px;
+    border-radius: 999px;
+    appearance: none;
+    background: oklch(0.98 0.01 255 / 12%);
+    border: 1px solid var(--line);
+    cursor: pointer;
+    transition: background-color 0.28s ease, box-shadow 0.28s ease, transform 0.16s ease;
+  }
+  .switch:checked { background: var(--teal); box-shadow: 0 0 0 4px oklch(0.82 0.14 175 / 18%), inset 0 1px 3px oklch(0 0 0 / 25%); }
+  .switch:active { transform: scale(0.94); }
+  .state { min-width: 36px; height: 16px; font-size: 11.5px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: var(--faint); }
+  .state::before { content: "OFF"; }
+  .switch:checked ~ .state { color: var(--teal); }
+  .switch:checked ~ .state::before { content: "ON"; }
+  .slider { width: 168px; margin-left: auto; accent-color: var(--violet); }
+  select {
+    padding: 9px 12px;
+    border-radius: 11px;
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--ink);
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    cursor: pointer;
+  }
+  .pbar { width: 150px; height: 8px; border-radius: 999px; background: oklch(0.98 0.01 255 / 10%); overflow: hidden; }
+  .pbar u { display: block; height: 100%; width: 64%; border-radius: 999px; background: linear-gradient(90deg, var(--amber), var(--rose)); }
+  progress { width: 150px; height: 8px; accent-color: var(--amber); }
+
+  .empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 40px 20px;
+    border-radius: 20px;
+    border: 1px dashed oklch(0.98 0.01 255 / 18%);
+    background: oklch(0.98 0.01 255 / 3%);
+    text-align: center;
+  }
+  .empty b { font-size: 15px; }
+  .empty p { margin: 0; font-size: 13px; color: var(--muted); max-width: 46ch; line-height: 1.6; }
+
+  @media (max-width: 860px) {
+    .app { grid-template-columns: 1fr; }
+    aside { display: none; }
+    .split { grid-template-columns: 1fr; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .kpi, .spark > i, .col > u, .donut, .panel, .live .ldot { animation: none; }
+    .pill, .switch, .nav-item, .col > u { transition: none; }
+  }
+</style>
+</head>
+<body>
+  <div class="app">
+    <aside>
+      <span class="logo"><span class="lgd"></span>velvet</span>
+      <span class="group">Workspace</span>
+      <span class="nav-item on"><span class="mk">•</span>Overview <span class="count">12</span></span>
+      <span class="nav-item"><span class="mk">•</span>Documents</span>
+      <span class="nav-item"><span class="mk">•</span>Renderers <span class="count">4</span></span>
+      <span class="nav-item"><span class="mk">•</span>Layouts</span>
+      <span class="group">System</span>
+      <span class="nav-item"><span class="mk">•</span>Compositor</span>
+      <span class="nav-item"><span class="mk">•</span>Assets</span>
+      <span class="nav-item"><span class="mk">•</span>Settings</span>
+      <div class="who">
+        <span class="avatar"></span>
+        <span><b>ifan855</b><span>maintainer</span></span>
+      </div>
+    </aside>
+
+    <div class="main">
+      <div class="topbar">
+        <h1>Render telemetry</h1>
+        <span class="live"><span class="ldot"></span>live</span>
+        <input class="search" type="text" placeholder="Search frames…">
+      </div>
+
+      <div class="content">
+        <div class="tabset">
+          <input type="radio" name="view" class="hit h1" checked>
+          <input type="radio" name="view" class="hit h2">
+          <input type="radio" name="view" class="hit h3">
+
+          <div class="strip">
+            <span class="pill p1">Overview</span>
+            <span class="pill p2">Frames</span>
+            <span class="pill p3">Settings</span>
+          </div>
+
+          <!-- ---- tab 1 ---- -->
+          <div class="panel one">
+            <div class="cards">
+              <div class="kpi">
+                <span class="k">Frame time</span>
+                <span class="v">2.4<small>ms</small></span>
+                <span class="delta up">-18%</span>
+                <div class="spark">
+                  <i style="height:40%"></i><i style="height:66%"></i><i style="height:32%"></i>
+                  <i style="height:78%"></i><i style="height:52%"></i><i style="height:90%"></i>
+                  <i style="height:60%"></i><i style="height:74%"></i>
+                </div>
+              </div>
+              <div class="kpi">
+                <span class="k">Nodes</span>
+                <span class="v">1 284</span>
+                <span class="delta up">+112</span>
+                <div class="spark">
+                  <i style="height:30%"></i><i style="height:44%"></i><i style="height:70%"></i>
+                  <i style="height:58%"></i><i style="height:82%"></i><i style="height:64%"></i>
+                  <i style="height:88%"></i><i style="height:72%"></i>
+                </div>
+              </div>
+              <div class="kpi">
+                <span class="k">Layout passes</span>
+                <span class="v">0.9<small>/s</small></span>
+                <span class="delta down">+6</span>
+                <div class="spark">
+                  <i style="height:62%"></i><i style="height:48%"></i><i style="height:74%"></i>
+                  <i style="height:36%"></i><i style="height:56%"></i><i style="height:80%"></i>
+                  <i style="height:44%"></i><i style="height:66%"></i>
+                </div>
+              </div>
+              <div class="kpi">
+                <span class="k">GPU backend</span>
+                <span class="v">Vulkan</span>
+                <span class="delta up">stable</span>
+                <div class="spark">
+                  <i style="height:84%"></i><i style="height:86%"></i><i style="height:80%"></i>
+                  <i style="height:88%"></i><i style="height:82%"></i><i style="height:90%"></i>
+                  <i style="height:85%"></i><i style="height:87%"></i>
+                </div>
+              </div>
+            </div>
+
+            <div class="split">
+              <div class="box">
+                <h3>Paint cost by layer · last 7 vsyncs</h3>
+                <div class="chart">
+                  <div class="col" style="--h: 58%"><s>0.7 ms</s><u></u><span>bg</span></div>
+                  <div class="col" style="--h: 84%"><s>1.1 ms</s><u></u><span>text</span></div>
+                  <div class="col" style="--h: 40%"><s>0.5 ms</s><u></u><span>shape</span></div>
+                  <div class="col" style="--h: 96%"><s>1.4 ms</s><u></u><span>blur</span></div>
+                  <div class="col" style="--h: 66%"><s>0.9 ms</s><u></u><span>grad</span></div>
+                  <div class="col" style="--h: 30%"><s>0.3 ms</s><u></u><span>line</span></div>
+                  <div class="col" style="--h: 74%"><s>1.0 ms</s><u></u><span>clip</span></div>
+                </div>
+              </div>
+              <div class="box">
+                <h3>Crate mix</h3>
+                <div class="donut">
+                  <span class="hole"></span>
+                  <b>72%<s>coverage</s></b>
+                </div>
+                <div class="legend">
+                  <div><span class="dot" style="background: var(--teal)"></span>taffy layout <em>36%</em></div>
+                  <div><span class="dot" style="background: var(--violet)"></span>Vello paint <em>27%</em></div>
+                  <div><span class="dot" style="background: var(--amber)"></span>parley text <em>20%</em></div>
+                  <div><span class="dot" style="background: var(--rose)"></span>cascade <em>17%</em></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- ---- tab 2 ---- -->
+          <div class="panel two">
+            <div class="log">
+              <h4>Frame log — scroll by dragging</h4>
+              <div class="ev">
+                <span class="bullet" style="background: var(--teal)"></span>
+                <span><b>Compositor-only update</b><p>translate/rotate/scale/opacity changed — no relayout, scene re-evaluated at vsync on the GPU path.</p></span>
+                <span class="time">12ms</span>
+              </div>
+              <div class="ev">
+                <span class="bullet" style="background: var(--amber)"></span>
+                <span><b>Layout-affecting animation</b><p>width animated on the main thread; flagged with will-change so the frame budget stays honest.</p></span>
+                <span class="time">31ms</span>
+              </div>
+              <div class="ev">
+                <span class="bullet" style="background: var(--violet)"></span>
+                <span><b>Transition interrupted</b><p>Restarted from the current animated value per the before-change-style rules instead of snapping.</p></span>
+                <span class="time">8ms</span>
+              </div>
+              <div class="ev">
+                <span class="bullet" style="background: var(--rose)"></span>
+                <span><b>:checked restyle</b><p>Pseudo-class flip travelled through the single restyle chokepoint and spawned 4 transitions.</p></span>
+                <span class="time">4ms</span>
+              </div>
+              <div class="ev">
+                <span class="bullet" style="background: var(--teal)"></span>
+                <span><b>Backdrop pass</b><p>Glassmorphism blur sampled the composited backdrop of the sticky header region.</p></span>
+                <span class="time">26ms</span>
+              </div>
+              <div class="ev">
+                <span class="bullet" style="background: var(--violet)"></span>
+                <span><b>Font registered</b><p>Inter 400/500/600/700 uploaded; generic families mapped to the bundled copy.</p></span>
+                <span class="time">2ms</span>
+              </div>
+            </div>
+            <div class="empty">
+              <b>No dropped frames</b>
+              <p>Everything above is produced by CSS state changes — hover the rows, press the switches. There is no script in this document.</p>
+            </div>
+          </div>
+
+          <!-- ---- tab 3 ---- -->
+          <div class="panel three">
+            <div class="box">
+              <h3>Motion &amp; theming</h3>
+              <div class="setting">
+                <span><b>Compositor animations</b><p>Keep transform + opacity work off the main thread.</p></span>
+                <input type="checkbox" class="switch" checked>
+                <span class="state"></span>
+              </div>
+              <div class="setting">
+                <span><b>Backdrop-filter passes</b><p>Real blur sampling for glass surfaces (roadmap item).</p></span>
+                <input type="checkbox" class="switch">
+                <span class="state"></span>
+              </div>
+              <div class="setting">
+                <span><b>Wide-gamut oklch</b><p>Perceptual interpolation for gradients.</p></span>
+                <input type="checkbox" class="switch" checked>
+                <span class="state"></span>
+              </div>
+              <div class="setting">
+                <span><b>Animation budget</b><p>Drag the range control — engine-drawn.</p></span>
+                <input type="range" class="slider" min="0" max="100" value="68">
+              </div>
+              <div class="setting">
+                <span><b>GPU backend order</b><p>Tap the select to open the popup.</p></span>
+                <select>
+                  <option value="vulkan">Vulkan first</option>
+                  <option value="gl">GLES second</option>
+                  <option value="all">All adapters</option>
+                </select>
+              </div>
+              <div class="setting">
+                <span><b>Golden test quota</b><p>Progress element, painted by the engine.</p></span>
+                <progress value="64" max="100"></progress>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

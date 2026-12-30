@@ -84,10 +84,22 @@
     background: var(--accent);
     border-color: var(--accent);
   }
+  /* Tick drawn as a rotated border box: the ✓ glyph is not in the bundled
+     Inter subset (it rendered as tofu). */
+  .check .box::before {
+    content: "";
+    display: block;
+    width: 11px;
+    height: 6px;
+    margin: 6px auto 3px;
+    border-left: 2px solid oklch(0.16 0.05 165);
+    border-bottom: 2px solid oklch(0.16 0.05 165);
+    transform: rotate(-45deg);
+    opacity: 0;
+    transition: opacity 0.15s ease;
+  }
   .check input:checked ~ .box::before {
-    content: "✓";
-    color: oklch(0.16 0.05 165);
-    font-weight: 700;
+    opacity: 1;
   }
   .check:hover .box { transform: scale(1.08); }
   /* Toggle: pill with sliding knob via :checked */
@@ -187,7 +199,18 @@
     font-weight: 600;
     cursor: pointer;
   }
-  summary::after { content: " ▾"; color: var(--muted); }
+  /* Chevron drawn as a rotated corner box (the ▾ glyph is not in the
+     bundled Inter subset). */
+  summary::after {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin-left: 8px;
+    border-right: 2px solid var(--muted);
+    border-bottom: 2px solid var(--muted);
+    transform: rotate(45deg) translateY(-2px);
+  }
   details p {
     margin: 10px 0 0 0;
     font-size: 13px;

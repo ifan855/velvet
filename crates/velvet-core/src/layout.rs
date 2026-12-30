@@ -23,7 +23,21 @@ pub type TaffyNodeId = taffy::NodeId;
 #[derive(Debug, Clone)]
 pub enum LeafMeta {
     /// Paragraph of inline content owned by `owner`, covering `run` nodes.
-    Paragraph { owner: NodeId, run: Vec<NodeId> },
+    /// `pre`/`post` carry the owner's ::before/::after text (content that
+    /// participates in the same inline flow, per css-content-3).
+    Paragraph {
+        owner: NodeId,
+        run: Vec<NodeId>,
+        pre: Option<(String, ComputedStyle)>,
+        post: Option<(String, ComputedStyle)>,
+    },
+    /// Standalone ::before/::after box with its own text (owner has no inline
+    /// run of its own — the pseudo content IS the content).
+    PseudoText {
+        owner: NodeId,
+        pseudo: crate::css::Pseudo,
+        content: String,
+    },
     /// Replaced element (image) with intrinsic size.
     Image {
         owner: NodeId,
@@ -48,18 +62,24 @@ pub struct ParagraphPaint {
     pub pos: (f32, f32),
     /// Number of lines to render (line-clamp), 0 = all.
     pub clamp: u32,
+    /// `Some` when this paragraph is a ::before/::after text of the owner.
+    pub pseudo: Option<crate::css::Pseudo>,
 }
 
 pub struct LayoutResult {
     pub taffy: TaffyTree<LeafMeta>,
     pub node_map: HashMap<NodeId, TaffyNodeId>,
     pub geometry: HashMap<NodeId, BoxGeometry>,
+    /// ::before/::after box geometry, keyed by (owner, pseudo).
+    pub pseudo_geometry: HashMap<(NodeId, crate::css::Pseudo), BoxGeometry>,
     /// Paragraphs keyed by owning element.
     pub paragraphs: Vec<ParagraphPaint>,
     /// Content size for scrollable containers: (width, height).
     pub scroll_content: HashMap<NodeId, (f32, f32)>,
     /// Root content height (for root scrolling).
     pub root_content_height: f32,
+    /// Root content width (for horizontal page scrolling).
+    pub root_content_width: f32,
     /// Prebuilt text layouts for form-control values/placeholders/selects.
     pub control_text: HashMap<NodeId, TextLayout>,
 }
@@ -67,6 +87,8 @@ pub struct LayoutResult {
 pub struct LayoutInputCx<'a> {
     pub dom: &'a crate::dom::Dom,
     pub styles: &'a HashMap<NodeId, ComputedStyle>,
+    /// Computed ::before/::after/::placeholder styles per element.
+    pub pseudo_styles: &'a HashMap<(NodeId, crate::css::Pseudo), ComputedStyle>,
     pub text: &'a mut TextEngine,
     pub viewport_w: f32,
     pub viewport_h: f32,
@@ -89,6 +111,7 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
 
     let dom: &crate::dom::Dom = cx.dom;
     let styles: &HashMap<NodeId, ComputedStyle> = cx.styles;
+    let pseudo_styles: &HashMap<(NodeId, crate::css::Pseudo), ComputedStyle> = cx.pseudo_styles;
     let text_engine: &mut TextEngine = cx.text;
 
     let measure = |input: LayoutInput,
@@ -101,8 +124,9 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
         if input.run_mode == RunMode::PerformHiddenLayout {
             return LayoutOutput::HIDDEN;
         }
-        let meta = match ctx {
-            Some(m) => m,
+        // Owned clone: match arms bind by value (pseudo metadata is small).
+        let meta = ctx.cloned();
+        match meta {
             // No leaf context = an empty box (thumb, swatch, dot...). It is
             // NOT hidden: style-derived definite sizes still apply (percent
             // width, aspect-ratio, explicit dimensions). Returning
@@ -118,93 +142,171 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
                     Baselines::NONE,
                 )
             }
-        };
-        match meta {
-            LeafMeta::Paragraph { run, .. } => {
-                let owner = first_parent_of_run(dom, run);
-                let cs = styles.get(&owner).cloned().unwrap_or_default();
-                let pieces = collect_inline_pieces(dom, run, cs.white_space);
-                let (_, runs) = pieces_to_runs(&pieces, styles);
-                if runs.is_empty() {
-                    return LayoutOutput::from_sizes_and_baselines(
+            Some(meta) => match meta {
+                LeafMeta::Paragraph {
+                    owner,
+                    run,
+                    pre,
+                    post,
+                } => {
+                    let owner = if run.is_empty() {
+                        owner
+                    } else {
+                        first_parent_of_run(dom, &run)
+                    };
+                    let cs = styles.get(&owner).cloned().unwrap_or_default();
+                    let pieces =
+                        pieces_with_pseudo(dom, &run, cs.white_space, pre.as_ref(), post.as_ref());
+                    let (_, runs) = pieces_to_runs(&pieces, styles);
+                    if runs.is_empty() {
+                        return LayoutOutput::from_sizes_and_baselines(
+                            Size {
+                                width: 0.0,
+                                height: 0.0,
+                            },
+                            ScrollableOverflow::ZERO,
+                            Baselines::NONE,
+                        );
+                    }
+                    // Wrap at the box's known width when taffy provides one (its
+                    // contract for text measures — the box WILL be that wide, and
+                    // the height we return must match text wrapped inside it).
+                    // Otherwise fall back to the available space: definite wraps,
+                    // MaxContent measures the unwrapped line, MinContent asks for
+                    // the smallest-word width (wrap at 0 = one word per line).
+                    let max_w = match input.known_dimensions.width {
+                        Some(kw) => Some(kw),
+                        None => match input.available_space.width {
+                            AvailableSpace::Definite(w) => Some(w),
+                            AvailableSpace::MaxContent => None,
+                            AvailableSpace::MinContent => Some(0.0),
+                        },
+                    };
+                    // Text is measured at scale 1.0: taffy space, the scene and
+                    // the text layouts all share CSS px units (the backend scales
+                    // the scene by the device DPR at render time). The wrap
+                    // constraint `max_w` is passed through in the same units.
+                    let layout = text_engine.build_layout_runs(&cs, &runs, 1.0, max_w);
+                    let mut h = layout.height();
+                    let w = layout.width();
+                    // line-clamp caps the BOX height too (paint truncates lines).
+                    if cs.line_clamp > 0 {
+                        let line_h = cs.line_height_px().max(1.0);
+                        h = h.min(line_h * cs.line_clamp as f32);
+                    }
+                    let baseline = first_baseline(&layout).unwrap_or(h);
+                    // Style-derived definite sizes (explicit width/height) win
+                    // over the content-measured size — taffy hands them to the
+                    // measure function and otherwise uses whatever we return.
+                    // Content sizes are ceiled so taffy's integer rounding can
+                    // never shrink a box below the text that has to fit in it
+                    // (a floored width re-wrapped one-line headings mid-word).
+                    LayoutOutput::from_sizes_and_baselines(
                         Size {
-                            width: 0.0,
-                            height: 0.0,
+                            width: input.known_dimensions.width.unwrap_or(w.ceil()),
+                            height: input.known_dimensions.height.unwrap_or(h.ceil()),
+                        },
+                        // Scrollable overflow must include text wider/taller than
+                        // the box (pre/nowrap runs, long unbreakable words) —
+                        // otherwise horizontal overflow is invisible to scroll
+                        // containers and gets cut off with no way to reach it.
+                        ScrollableOverflow::new(
+                            Rect {
+                                left: 0.0,
+                                top: 0.0,
+                                right: w.ceil().max(input.known_dimensions.width.unwrap_or(0.0)),
+                                bottom: h.ceil().max(input.known_dimensions.height.unwrap_or(0.0)),
+                            },
+                            taffy::geometry::Point { x: false, y: false },
+                        ),
+                        Baselines {
+                            first: Some(baseline),
+                            last: None,
+                        },
+                    )
+                }
+                LeafMeta::PseudoText {
+                    owner,
+                    pseudo,
+                    content,
+                } => {
+                    let cs = pseudo_styles
+                        .get(&(owner, pseudo))
+                        .cloned()
+                        .unwrap_or_default();
+                    let runs = if content.is_empty() {
+                        Vec::new()
+                    } else {
+                        let pieces = vec![InlinePiece::Styled {
+                            text: content,
+                            style: cs.clone(),
+                        }];
+                        pieces_to_runs(&pieces, styles).1
+                    };
+                    if runs.is_empty() {
+                        return LayoutOutput::from_sizes_and_baselines(
+                            Size {
+                                width: input.known_dimensions.width.unwrap_or(0.0),
+                                height: input.known_dimensions.height.unwrap_or(0.0),
+                            },
+                            ScrollableOverflow::ZERO,
+                            Baselines::NONE,
+                        );
+                    }
+                    let max_w = match input.known_dimensions.width {
+                        Some(kw) => Some(kw),
+                        None => match input.available_space.width {
+                            AvailableSpace::Definite(w) => Some(w),
+                            AvailableSpace::MaxContent => None,
+                            AvailableSpace::MinContent => Some(0.0),
+                        },
+                    };
+                    let layout = text_engine.build_layout_runs(&cs, &runs, 1.0, max_w);
+                    let h = layout.height();
+                    let w = layout.width();
+                    LayoutOutput::from_sizes_and_baselines(
+                        Size {
+                            width: input.known_dimensions.width.unwrap_or(w.ceil()),
+                            height: input.known_dimensions.height.unwrap_or(h.ceil()),
+                        },
+                        ScrollableOverflow::new(
+                            Rect {
+                                left: 0.0,
+                                top: 0.0,
+                                right: w.ceil().max(input.known_dimensions.width.unwrap_or(0.0)),
+                                bottom: h.ceil().max(input.known_dimensions.height.unwrap_or(0.0)),
+                            },
+                            taffy::geometry::Point { x: false, y: false },
+                        ),
+                        Baselines::NONE,
+                    )
+                }
+                LeafMeta::Image { intrinsic, .. } => {
+                    let style_w = input.known_dimensions.width;
+                    let style_h = input.known_dimensions.height;
+                    let (iw, ih) = intrinsic.unwrap_or((0.0, 0.0));
+                    let w = style_w.unwrap_or(iw);
+                    let h = match (style_h, style_w) {
+                        (Some(h), _) => h,
+                        (None, Some(w)) => {
+                            if iw > 0.0 {
+                                w * ih / iw
+                            } else {
+                                ih
+                            }
+                        }
+                        _ => ih,
+                    };
+                    LayoutOutput::from_sizes_and_baselines(
+                        Size {
+                            width: w,
+                            height: h,
                         },
                         ScrollableOverflow::ZERO,
                         Baselines::NONE,
-                    );
+                    )
                 }
-                // Wrap at the box's known width when taffy provides one (its
-                // contract for text measures — the box WILL be that wide, and
-                // the height we return must match text wrapped inside it).
-                // Otherwise fall back to the available space: definite wraps,
-                // MaxContent measures the unwrapped line, MinContent asks for
-                // the smallest-word width (wrap at 0 = one word per line).
-                let max_w = match input.known_dimensions.width {
-                    Some(kw) => Some(kw),
-                    None => match input.available_space.width {
-                        AvailableSpace::Definite(w) => Some(w),
-                        AvailableSpace::MaxContent => None,
-                        AvailableSpace::MinContent => Some(0.0),
-                    },
-                };
-                // Text is measured at scale 1.0: taffy space, the scene and
-                // the text layouts all share CSS px units (the backend scales
-                // the scene by the device DPR at render time). The wrap
-                // constraint `max_w` is passed through in the same units.
-                let layout = text_engine.build_layout_runs(&cs, &runs, 1.0, max_w);
-                let mut h = layout.height();
-                let w = layout.width();
-                // line-clamp caps the BOX height too (paint truncates lines).
-                if cs.line_clamp > 0 {
-                    let line_h = cs.line_height_px().max(1.0);
-                    h = h.min(line_h * cs.line_clamp as f32);
-                }
-                let baseline = first_baseline(&layout).unwrap_or(h);
-                // Style-derived definite sizes (explicit width/height) win
-                // over the content-measured size — taffy hands them to the
-                // measure function and otherwise uses whatever we return.
-                // Content sizes are ceiled so taffy's integer rounding can
-                // never shrink a box below the text that has to fit in it
-                // (a floored width re-wrapped one-line headings mid-word).
-                LayoutOutput::from_sizes_and_baselines(
-                    Size {
-                        width: input.known_dimensions.width.unwrap_or(w.ceil()),
-                        height: input.known_dimensions.height.unwrap_or(h.ceil()),
-                    },
-                    ScrollableOverflow::ZERO,
-                    Baselines {
-                        first: Some(baseline),
-                        last: None,
-                    },
-                )
-            }
-            LeafMeta::Image { intrinsic, .. } => {
-                let style_w = input.known_dimensions.width;
-                let style_h = input.known_dimensions.height;
-                let (iw, ih) = intrinsic.unwrap_or((0.0, 0.0));
-                let w = style_w.unwrap_or(iw);
-                let h = match (style_h, style_w) {
-                    (Some(h), _) => h,
-                    (None, Some(w)) => {
-                        if iw > 0.0 {
-                            w * ih / iw
-                        } else {
-                            ih
-                        }
-                    }
-                    _ => ih,
-                };
-                LayoutOutput::from_sizes_and_baselines(
-                    Size {
-                        width: w,
-                        height: h,
-                    },
-                    ScrollableOverflow::ZERO,
-                    Baselines::NONE,
-                )
-            }
+            },
         }
     };
 
@@ -220,9 +322,11 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
 
     // Map results back.
     let mut geometry: HashMap<NodeId, BoxGeometry> = HashMap::new();
+    let mut pseudo_geometry: HashMap<(NodeId, crate::css::Pseudo), BoxGeometry> = HashMap::new();
     let mut paragraphs: Vec<ParagraphPaint> = Vec::new();
     let mut scroll_content: HashMap<NodeId, (f32, f32)> = HashMap::new();
     let mut root_content_height = 0.0f32;
+    let mut root_content_width = 0.0f32;
 
     let mut inv: HashMap<TaffyNodeId, NodeId> = HashMap::new();
     for (&dn, &tnn) in node_map.iter() {
@@ -258,12 +362,54 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
             let cl = tree.layout(*ctn).expect("layout");
             let cx_ = border_box.x + cl.location.x;
             let cy_ = border_box.y + cl.location.y;
+            // ::before/::after boxes: record geometry (paint draws their
+            // visuals) and lay out their text when non-empty.
+            if let Some(LeafMeta::PseudoText {
+                owner,
+                pseudo,
+                content,
+            }) = tree.get_node_context(*ctn).cloned()
+            {
+                pseudo_geometry.insert(
+                    (owner, pseudo),
+                    BoxGeometry {
+                        x: cx_,
+                        y: cy_,
+                        w: cl.size.width,
+                        h: cl.size.height,
+                    },
+                );
+                if !content.trim().is_empty() {
+                    let cs = cx
+                        .pseudo_styles
+                        .get(&(owner, pseudo))
+                        .cloned()
+                        .unwrap_or_default();
+                    let max_adv = cl.size.width.max(0.0);
+                    let tlayout = cx.text.build_layout(&content, &cs, 1.0, Some(max_adv));
+                    paragraphs.push(ParagraphPaint {
+                        owner,
+                        layout: tlayout,
+                        pos: (cx_, cy_),
+                        clamp: 0,
+                        pseudo: Some(pseudo),
+                    });
+                }
+                continue; // leaves have no children
+            }
             // Text-leaf elements (and paragraph leaves of mixed containers)
             // build their final paint layout here.
-            if let Some(LeafMeta::Paragraph { owner, run }) = tree.get_node_context(*ctn).cloned() {
+            if let Some(LeafMeta::Paragraph {
+                owner,
+                run,
+                pre,
+                post,
+            }) = tree.get_node_context(*ctn).cloned()
+            {
                 let avail_w = cl.size.width;
                 let cs = cx.styles.get(&owner).cloned().unwrap_or_default();
-                let pieces = collect_inline_pieces(cx.dom, &run, cs.white_space);
+                let pieces =
+                    pieces_with_pseudo(cx.dom, &run, cs.white_space, pre.as_ref(), post.as_ref());
                 let (_, runs) = pieces_to_runs(&pieces, cx.styles);
                 if !runs.is_empty() {
                     // `avail_w` and the wrap constraint are both in CSS px:
@@ -293,6 +439,7 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
                         // leaf's laid-out location.
                         pos: (cx_, cy_),
                         clamp,
+                        pseudo: None,
                     });
                 }
                 // Record geometry for the element itself (it may be a real
@@ -318,32 +465,37 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
             stack.push(c);
         }
 
-        // Scrollable content size.
+        // Scrollable content size: taffy's scrollable overflow rect (includes
+        // overflowing text and out-of-flow children), floored at the box size.
         let is_scrollable = s
             .map(|st| {
                 matches!(
+                    st.overflow_x,
+                    crate::style::Overflow::Scroll | crate::style::Overflow::Auto
+                ) || matches!(
                     st.overflow_y,
                     crate::style::Overflow::Scroll | crate::style::Overflow::Auto
                 )
             })
             .unwrap_or(false);
         if is_scrollable {
-            let mut content_h = border_box.h;
-            let mut content_w = border_box.w;
-            for ctn in &child_tns {
-                let cl = tree.layout(*ctn).expect("layout");
-                content_h = content_h.max(cl.location.y + cl.size.height);
-                content_w = content_w.max(cl.location.x + cl.size.width);
-            }
+            let overflow = tree
+                .layout(tn)
+                .expect("layout")
+                .scrollable_overflow_rect
+                .rect();
+            let content_h = overflow.bottom.max(border_box.h);
+            let content_w = overflow.right.max(border_box.w);
             scroll_content.insert(node, (content_w, content_h));
         }
         if node == root_el {
-            let mut ch = border_box.h;
-            for ctn in &child_tns {
-                let cl = tree.layout(*ctn).expect("layout");
-                ch = ch.max(cl.location.y + cl.size.height);
-            }
-            root_content_height = ch;
+            let overflow = tree
+                .layout(tn)
+                .expect("layout")
+                .scrollable_overflow_rect
+                .rect();
+            root_content_height = overflow.bottom.max(border_box.h);
+            root_content_width = overflow.right.max(border_box.w);
         }
     }
 
@@ -351,9 +503,11 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
         taffy: tree,
         node_map,
         geometry,
+        pseudo_geometry,
         paragraphs,
         scroll_content,
         root_content_height,
+        root_content_width,
         control_text: HashMap::new(),
     }
 }
@@ -382,8 +536,22 @@ fn first_baseline(layout: &TextLayout) -> Option<f32> {
 enum ChildSpec {
     /// Block-level element (recursive subtree) with its own style.
     Block(NodeId, ComputedStyle),
-    /// Inline run (text + inline elements) → one paragraph leaf.
-    Paragraph(Vec<NodeId>, ComputedStyle),
+    /// Inline run (text + inline elements) → one paragraph leaf. `pre`/`post`
+    /// carry the owner's ::before/::after text (inline pseudo content).
+    Paragraph {
+        run: Vec<NodeId>,
+        style: ComputedStyle,
+        pre: Option<(String, ComputedStyle)>,
+        post: Option<(String, ComputedStyle)>,
+    },
+    /// ::before/::after BOX (content "" or standalone text leaf).
+    Pseudo {
+        owner: NodeId,
+        pseudo: crate::css::Pseudo,
+        style: ComputedStyle,
+        /// Non-empty pseudo text rendered inside the box (its own leaf).
+        text: Option<String>,
+    },
     /// Image leaf.
     Image(NodeId, ComputedStyle),
 }
@@ -392,22 +560,28 @@ impl ChildSpec {
     fn order(&self) -> i32 {
         match self {
             ChildSpec::Block(_, s) | ChildSpec::Image(_, s) => s.order,
-            ChildSpec::Paragraph(_, s) => s.order,
+            ChildSpec::Paragraph { style: s, .. } => s.order,
+            ChildSpec::Pseudo { style: s, .. } => s.order,
         }
     }
     fn is_blockish(&self) -> bool {
-        matches!(self, ChildSpec::Block(..) | ChildSpec::Image(..))
+        matches!(
+            self,
+            ChildSpec::Block(..) | ChildSpec::Image(..) | ChildSpec::Pseudo { .. }
+        )
     }
     fn margin_top(&self) -> Length {
         match self {
             ChildSpec::Block(_, s) | ChildSpec::Image(_, s) => s.margin[0],
-            ChildSpec::Paragraph(..) => Length::Px(0.0),
+            ChildSpec::Paragraph { .. } => Length::Px(0.0),
+            ChildSpec::Pseudo { style: s, .. } => s.margin[0],
         }
     }
     fn margin_bottom(&self) -> Length {
         match self {
             ChildSpec::Block(_, s) | ChildSpec::Image(_, s) => s.margin[2],
-            ChildSpec::Paragraph(..) => Length::Px(0.0),
+            ChildSpec::Paragraph { .. } => Length::Px(0.0),
+            ChildSpec::Pseudo { style: s, .. } => s.margin[2],
         }
     }
     fn set_margin_top(&mut self, v: Length) {
@@ -530,6 +704,69 @@ fn build_subtree(
     }
     flush_inline_spec(cx, node, &mut inline_run, &mut specs);
 
+    // ::before / ::after pseudo content (css-content-3): pseudo boxes join the
+    // owner's layout — `content: ""` is a styled box (toggle knobs, ticks),
+    // text merges into the owner's inline run when one exists (badges, hints)
+    // or forms the content of its own box otherwise.
+    for (which, at_start) in [
+        (crate::css::Pseudo::Before, true),
+        (crate::css::Pseudo::After, false),
+    ] {
+        let Some(pstyle) = cx
+            .pseudo_styles
+            .get(&(node, which))
+            .cloned()
+            .filter(|s| s.content.is_some())
+        else {
+            continue;
+        };
+        let content = pstyle.content.clone().unwrap_or_default();
+        let insert_at = if at_start { 0 } else { specs.len() };
+        if content.is_empty() {
+            specs.insert(
+                insert_at,
+                ChildSpec::Pseudo {
+                    owner: node,
+                    pseudo: which,
+                    style: pstyle,
+                    text: None,
+                },
+            );
+            continue;
+        }
+        let para_ix = if at_start {
+            specs
+                .iter()
+                .position(|s| matches!(s, ChildSpec::Paragraph { .. }))
+        } else {
+            specs
+                .iter()
+                .rposition(|s| matches!(s, ChildSpec::Paragraph { .. }))
+        };
+        match para_ix {
+            Some(ix) => {
+                if let ChildSpec::Paragraph { pre, post, .. } = &mut specs[ix] {
+                    if at_start {
+                        *pre = Some((content, pstyle));
+                    } else {
+                        *post = Some((content, pstyle));
+                    }
+                }
+            }
+            None => {
+                specs.insert(
+                    insert_at,
+                    ChildSpec::Pseudo {
+                        owner: node,
+                        pseudo: which,
+                        style: pstyle,
+                        text: Some(content),
+                    },
+                );
+            }
+        }
+    }
+
     // Flex/grid `order` reorders items (stable: equal orders keep DOM order).
     if matches!(style.display, VDisplay::Flex | VDisplay::Grid)
         && specs.iter().any(|s| s.order() != 0)
@@ -610,7 +847,12 @@ fn build_subtree(
                 node_map.insert(*id, tn);
                 taffy_children.push(tn);
             }
-            ChildSpec::Paragraph(run, owner_style) => {
+            ChildSpec::Paragraph {
+                run,
+                style: owner_style,
+                pre,
+                post,
+            } => {
                 let mut st = apply_cross_clamp(
                     to_taffy_style(owner_style, basis, false),
                     owner_style,
@@ -632,9 +874,31 @@ fn build_subtree(
                         LeafMeta::Paragraph {
                             owner: node,
                             run: run.clone(),
+                            pre: pre.clone(),
+                            post: post.clone(),
                         },
                     )
                     .expect("paragraph leaf");
+                taffy_children.push(tn);
+            }
+            ChildSpec::Pseudo {
+                owner: powner,
+                pseudo,
+                style: pstyle,
+                text,
+            } => {
+                let st =
+                    apply_cross_clamp(to_taffy_style(pstyle, basis, false), pstyle, child_clamp);
+                let tn = tree
+                    .new_leaf_with_context(
+                        st,
+                        LeafMeta::PseudoText {
+                            owner: *powner,
+                            pseudo: *pseudo,
+                            content: text.clone().unwrap_or_default(),
+                        },
+                    )
+                    .expect("pseudo leaf");
                 taffy_children.push(tn);
             }
         }
@@ -644,13 +908,15 @@ fn build_subtree(
     // taffy then sizes it by measuring the paragraph directly (like real
     // engines), instead of wrapping an empty-sized container around a leaf.
     if taffy_children.is_empty() {
-        if let Some(ChildSpec::Paragraph(run, _)) = specs.first() {
+        if let Some(ChildSpec::Paragraph { run, pre, post, .. }) = specs.first() {
             let tn = tree
                 .new_leaf_with_context(
                     to_taffy_style(&style, basis, false),
                     LeafMeta::Paragraph {
                         owner: node,
                         run: run.clone(),
+                        pre: pre.clone(),
+                        post: post.clone(),
                     },
                 )
                 .expect("text leaf");
@@ -765,7 +1031,12 @@ fn flush_inline_spec(
         return;
     }
     let style = cx.styles.get(&owner).cloned().unwrap_or_default();
-    specs.push(ChildSpec::Paragraph(run_taken, style));
+    specs.push(ChildSpec::Paragraph {
+        run: run_taken,
+        style,
+        pre: None,
+        post: None,
+    });
 }
 
 fn has_inline_text(dom: &crate::dom::Dom, n: NodeId) -> bool {
@@ -782,8 +1053,46 @@ fn has_inline_text(dom: &crate::dom::Dom, n: NodeId) -> bool {
 }
 
 /// Inline content pieces for a paragraph.
+#[derive(Debug, Clone)]
 pub enum InlinePiece {
-    Text { text: String, style_node: NodeId },
+    Text {
+        text: String,
+        style_node: NodeId,
+    },
+    /// Pseudo-element text (::before/::after): styled directly, no DOM node.
+    Styled {
+        text: String,
+        style: ComputedStyle,
+    },
+}
+
+/// Inline pieces of a run plus the owner's ::before/::after text.
+pub fn pieces_with_pseudo(
+    dom: &crate::dom::Dom,
+    run: &[NodeId],
+    ws: VWhiteSpace,
+    pre: Option<&(String, ComputedStyle)>,
+    post: Option<&(String, ComputedStyle)>,
+) -> Vec<InlinePiece> {
+    let mut out = Vec::new();
+    if let Some((text, style)) = pre {
+        if !text.is_empty() {
+            out.push(InlinePiece::Styled {
+                text: text.clone(),
+                style: style.clone(),
+            });
+        }
+    }
+    out.extend(collect_inline_pieces(dom, run, ws));
+    if let Some((text, style)) = post {
+        if !text.is_empty() {
+            out.push(InlinePiece::Styled {
+                text: text.clone(),
+                style: style.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// Collect inline pieces with `white-space`-aware collapsing. Each piece's
@@ -914,13 +1223,20 @@ pub fn pieces_to_runs(
     let mut text = String::new();
     let mut runs = Vec::new();
     for p in pieces {
-        let InlinePiece::Text {
-            text: t,
-            style_node,
-        } = p;
-        let st = styles.get(style_node).cloned().unwrap_or_default();
-        text.push_str(t);
-        runs.push((t.clone(), st));
+        match p {
+            InlinePiece::Text {
+                text: t,
+                style_node,
+            } => {
+                let st = styles.get(style_node).cloned().unwrap_or_default();
+                text.push_str(t);
+                runs.push((t.clone(), st));
+            }
+            InlinePiece::Styled { text: t, style } => {
+                text.push_str(t);
+                runs.push((t.clone(), style.clone()));
+            }
+        }
     }
     (text, runs)
 }

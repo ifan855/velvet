@@ -6,7 +6,10 @@ html { display: block; }
 head, style, script, meta, link, title, noscript, template { display: none; }
 div, section, article, header, footer, nav, main, aside, address, form,
 fieldset, datalist, details, summary, dialog, blockquote, figure, figcaption,
-ul, ol, li, dl, dt, dd, menu, dir, optgroup, option { display: block; }
+ul, ol, li, dl, dt, dd, menu, dir, optgroup { display: block; }
+/* A closed <select> draws its value through the engine's control text; its
+   <option> children must not lay out inside it (they rendered stacked). */
+option { display: none; }
 body {
     display: block;
     margin: 8px;

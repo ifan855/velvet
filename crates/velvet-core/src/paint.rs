@@ -8,7 +8,7 @@ use crate::layout::{BoxGeometry, LayoutResult, ParagraphPaint};
 use crate::style::{ComputedStyle, Display, ElementState, Overflow, Position};
 use crate::text::TextBrush;
 use crate::values::{
-    BackgroundImage, BgDim, BgRepeat, BgSize, ClipPath, GradientDesc, GradientKind, LenPct,
+    BackgroundImage, BgDim, BgRepeat, BgSize, ClipPath, GradientDesc, GradientKind, LenPct, Length,
 };
 use kurbo::{Affine, Rect, RoundedRect, Shape};
 use peniko::color::DynamicColor;
@@ -41,7 +41,13 @@ pub struct HitBox {
 
 struct Frame {
     transform: Affine,
+    /// Accumulated scroll translation applied to content (subtracting each
+    /// scroller's scrollTop/Left, i.e. content moves up/left as the user
+    /// scrolls down/right).
     scroll: (f32, f32),
+    /// Screen-space content box (y0, y1) of the nearest ancestor scroll
+    /// container — the scrollport sticky positioning resolves against.
+    scrollport: (f32, f32),
 }
 
 /// Paint the whole document into a Vello scene. Records hit boxes for input.
@@ -50,11 +56,61 @@ pub fn paint(cx: &PaintCx, scene: &mut vello::Scene, hit_boxes: &mut Vec<HitBox>
         Some(r) => r,
         None => return,
     };
+    // CSS background propagation: the root element's background (falling back
+    // to the body's) paints the whole canvas — overscrolled regions show it
+    // instead of the render target's base color (the "white mess" below a
+    // scrolled dark page).
+    paint_canvas_background(cx, scene, root_el);
     let mut frame = Frame {
         transform: Affine::IDENTITY,
         scroll: (0.0, 0.0),
+        scrollport: (0.0, cx.viewport.1),
     };
     paint_node(cx, scene, hit_boxes, root_el, &mut frame);
+}
+
+/// Fill the viewport with the propagated root/body background.
+fn paint_canvas_background(cx: &PaintCx, scene: &mut vello::Scene, root_el: NodeId) {
+    let style = match cx.styles.get(&root_el) {
+        Some(s) if has_visible_background(s) => s.clone(),
+        _ => {
+            let body = cx
+                .dom
+                .element_children(root_el)
+                .find(|c| cx.dom.node(*c).tag() == "body");
+            match body.and_then(|b| cx.styles.get(&b)) {
+                Some(s) if has_visible_background(s) => s.clone(),
+                _ => return,
+            }
+        }
+    };
+    let geom = BoxGeometry {
+        x: 0.0,
+        y: 0.0,
+        w: cx.viewport.0,
+        h: cx.viewport.1,
+    };
+    for layer in &style.background {
+        if let Some(color) = layer.color {
+            scene.fill(
+                peniko::Fill::NonZero,
+                Affine::IDENTITY,
+                color,
+                None,
+                &Rect::new(0.0, 0.0, geom.w as f64, geom.h as f64),
+            );
+        }
+        if let Some(BackgroundImage::Gradient(g)) = &layer.image {
+            paint_gradient(scene, g, &geom, 0.0, Affine::IDENTITY, (0.0, 0.0));
+        }
+    }
+}
+
+fn has_visible_background(style: &ComputedStyle) -> bool {
+    style
+        .background
+        .iter()
+        .any(|l| l.image.is_some() || l.color.map(|c| c.components[3] > 0.0).unwrap_or(false))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -75,17 +131,43 @@ fn paint_node(
         return;
     };
 
-    // Scroll offsets apply to `overflow-y: scroll/auto` containers — and to
+    // Scroll offsets apply to `overflow: scroll/auto` containers — and to
     // the root element, which always scrolls as a page even though its
     // computed overflow is `visible` (browsers scroll the viewport, not a
-    // container). Without the root case here, `scroll_root` stored an offset
-    // that paint silently ignored and wheel/touch page scrolling did nothing.
+    // container). Offsets are scrollTop/scrollLeft: content translates by
+    // MINUS the offset (scrolling down moves content up).
     let is_root_el = cx.dom.element_children(cx.dom.document).next() == Some(node);
-    let (sx, sy) = if matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto) || is_root_el {
+    let (sx, sy) = if matches!(style.overflow_x, Overflow::Scroll | Overflow::Auto)
+        || matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto)
+        || is_root_el
+    {
         cx.scroll_offsets.get(&node).copied().unwrap_or((0.0, 0.0))
     } else {
         (0.0, 0.0)
     };
+
+    // Sticky: pin the element inside the ancestor scrollport once the user
+    // scrolls past it (top/bottom insets; left/right not supported).
+    let mut sticky_shift = (0.0f32, 0.0f32);
+    if style.position == Position::Sticky {
+        if let Length::Px(top) = style.inset[0] {
+            let base_y = geom.y + frame.scroll.1 - sy;
+            let pin_y = frame.scrollport.0 + top;
+            let max_y = (frame.scrollport.1 - geom.h).max(pin_y);
+            sticky_shift.1 = (pin_y - base_y).clamp(0.0, (max_y - base_y).max(0.0));
+        } else if let Length::Px(bottom) = style.inset[2] {
+            let base_bottom = geom.y + geom.h + frame.scroll.1 - sy;
+            sticky_shift.1 = (frame.scrollport.1 - bottom - base_bottom).max(0.0);
+        }
+    }
+    // Element-local scroll offset for its own content (text) and children.
+    let own_scroll = (
+        frame.scroll.0 - sx + sticky_shift.0,
+        frame.scroll.1 - sy + sticky_shift.1,
+    );
+    // Fixed-position subtrees pin to the viewport (their scroll resets).
+    let is_fixed = matches!(style.position, Position::Fixed);
+    let content_scroll = if is_fixed { (0.0, 0.0) } else { own_scroll };
 
     // Local transform.
     let mut local = frame.transform;
@@ -116,8 +198,8 @@ fn paint_node(
                 // The shape is built in local box coords; offset via the transform.
                 let clip_t = local
                     * Affine::translate((
-                        (geom.x + frame.scroll.0) as f64,
-                        (geom.y + frame.scroll.1) as f64,
+                        (geom.x + own_scroll.0) as f64,
+                        (geom.y + own_scroll.1) as f64,
                     ));
                 scene.push_clip_layer(peniko::Fill::NonZero, clip_t, &shape);
                 true
@@ -129,16 +211,19 @@ fn paint_node(
     };
 
     // Own visuals (shadows, background, border) in border-box space.
-    paint_box_visuals(cx, scene, style, &geom, local, frame.scroll);
+    paint_box_visuals(cx, scene, style, &geom, local, own_scroll);
+
+    // ::before box visual (its text paints with the paragraphs below).
+    paint_pseudo_box(cx, scene, node, Pseudo::Before, local, content_scroll);
 
     let radius = radius_px(style, &geom);
     let clips_children = !matches!(style.overflow_x, Overflow::Visible)
         || !matches!(style.overflow_y, Overflow::Visible);
     let border = Rect::new(
-        (geom.x + frame.scroll.0) as f64,
-        (geom.y + frame.scroll.1) as f64,
-        (geom.x + frame.scroll.0 + geom.w) as f64,
-        (geom.y + frame.scroll.1 + geom.h) as f64,
+        (geom.x + own_scroll.0) as f64,
+        (geom.y + own_scroll.1) as f64,
+        (geom.x + own_scroll.0 + geom.w) as f64,
+        (geom.y + own_scroll.1 + geom.h) as f64,
     );
     let rounded = RoundedRect::from_rect(border, radius.max(0.0) as f64);
     if clips_children {
@@ -146,7 +231,7 @@ fn paint_node(
     }
 
     // Engine-drawn form controls (before children so labels still paint).
-    paint_form_control(cx, scene, node, style, &geom, local, frame);
+    paint_form_control(cx, scene, node, style, &geom, local, own_scroll);
 
     // Images (replaced content).
     if cx.dom.node(node).tag() == "img" {
@@ -157,8 +242,8 @@ fn paint_node(
             .and_then(|e| e.attr("src"))
             .unwrap_or("");
         if let Some(img) = cx.images.get(src) {
-            let content_x = geom.x + style.padding[3].resolve(geom.w) + frame.scroll.0;
-            let content_y = geom.y + style.padding[0].resolve(geom.w) + frame.scroll.1;
+            let content_x = geom.x + style.padding[3].resolve(geom.w) + own_scroll.0;
+            let content_y = geom.y + style.padding[0].resolve(geom.w) + own_scroll.1;
             let content_w =
                 (geom.w - style.padding[3].resolve(geom.w) - style.padding[1].resolve(geom.w))
                     .max(0.0);
@@ -188,24 +273,47 @@ fn paint_node(
     // then positive z-index (approximate spec stacking within the context).
     let children: Vec<NodeId> = cx.dom.element_children(node).collect();
     let (neg, rest, pos) = split_z(children.iter().copied(), cx);
+    // This element is a scroll container (or the root): its children resolve
+    // sticky positions against its content box (screen-space).
+    let scrollport = if is_root_el
+        || matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto)
+        || matches!(style.overflow_x, Overflow::Scroll | Overflow::Auto)
+    {
+        (
+            (geom.y + style.padding[0].resolve(geom.w) + content_scroll.1) as f64 as f32,
+            (geom.y + geom.h - style.padding[2].resolve(geom.w) + content_scroll.1) as f64 as f32,
+        )
+    } else {
+        frame.scrollport
+    };
     let mut child_frame = Frame {
         transform: local,
-        scroll: if matches!(style.position, Position::Fixed) {
-            (0.0, 0.0)
-        } else {
-            (frame.scroll.0 + sx, frame.scroll.1 + sy)
-        },
+        scroll: content_scroll,
+        scrollport,
     };
     for child in neg.iter().chain(rest.iter()).chain(pos.iter()) {
         paint_node(cx, scene, hit, *child, &mut child_frame);
     }
 
     // Text paragraphs (inline content paints above earlier siblings' blocks).
+    // Inline text is content: it translates with the element's scroll offset
+    // (previously it stayed put while boxes scrolled — the "white mess").
     for para in &cx.layout.paragraphs {
-        if para.owner == node {
-            draw_paragraph(scene, para, local, style);
+        if para.owner != node {
+            continue;
+        }
+        match para.pseudo {
+            Some(pseudo) => {
+                if let Some(pstyle) = cx.pseudo_styles.get(&(node, pseudo)) {
+                    draw_paragraph(scene, para, local, pstyle, content_scroll);
+                }
+            }
+            None => draw_paragraph(scene, para, local, style, content_scroll),
         }
     }
+
+    // ::after box visual.
+    paint_pseudo_box(cx, scene, node, Pseudo::After, local, content_scroll);
 
     if clips_children {
         scene.pop_layer();
@@ -213,6 +321,55 @@ fn paint_node(
     if clip_pushed {
         scene.pop_layer();
     }
+    if pushed_opacity {
+        scene.pop_layer();
+    }
+}
+
+/// Paint a ::before/::after box (background, border, radius, own transform).
+/// Its text, when any, is drawn through the paragraphs loop.
+fn paint_pseudo_box(
+    cx: &PaintCx,
+    scene: &mut vello::Scene,
+    node: NodeId,
+    pseudo: Pseudo,
+    parent_transform: Affine,
+    scroll: (f32, f32),
+) {
+    let Some(pstyle) = cx.pseudo_styles.get(&(node, pseudo)) else {
+        return;
+    };
+    let Some(geom) = cx.layout.pseudo_geometry.get(&(node, pseudo)) else {
+        return;
+    };
+    let mut local = parent_transform;
+    if !pstyle.transform.0.is_empty() {
+        let m = crate::anim::transform_matrix(&pstyle.transform, geom.w, geom.h);
+        let origin = transform_origin_px(pstyle, geom);
+        local = local
+            * Affine::translate((origin.0 as f64, origin.1 as f64))
+            * m
+            * Affine::translate((-origin.0 as f64, -origin.1 as f64));
+    }
+    // Pseudo opacity (`.box::before { opacity: 0 }` hides a state tick until
+    // its state rule raises it).
+    let pushed_opacity = pstyle.opacity < 1.0;
+    if pushed_opacity {
+        let bounds = Rect::new(
+            (geom.x + scroll.0 - 2.0) as f64,
+            (geom.y + scroll.1 - 2.0) as f64,
+            (geom.x + scroll.0 + geom.w + 2.0) as f64,
+            (geom.y + scroll.1 + geom.h + 2.0) as f64,
+        );
+        scene.push_layer(
+            peniko::Fill::NonZero,
+            peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
+            pstyle.opacity,
+            local,
+            &bounds,
+        );
+    }
+    paint_box_visuals(cx, scene, pstyle, geom, local, scroll);
     if pushed_opacity {
         scene.pop_layer();
     }
@@ -289,9 +446,33 @@ pub fn draw_paragraph(
     para: &ParagraphPaint,
     transform: Affine,
     owner_style: &ComputedStyle,
+    scroll: (f32, f32),
 ) {
-    let base = transform * Affine::translate((para.pos.0 as f64, para.pos.1 as f64));
+    let base = transform
+        * Affine::translate((
+            (para.pos.0 + scroll.0) as f64,
+            (para.pos.1 + scroll.1) as f64,
+        ));
     let styles = para.layout.styles();
+    // `-webkit-background-clip: text`: the last gradient layer paints the
+    // glyphs (the box fill is skipped in paint_box_visuals). Gradient space
+    // is the paragraph box: the base transform already sits at its origin.
+    let clip_gradient = if owner_style.background_clip_text {
+        owner_style
+            .background
+            .iter()
+            .rev()
+            .find_map(|l| match &l.image {
+                Some(BackgroundImage::Gradient(g)) => Some(build_peniko_gradient(
+                    g,
+                    para.layout.width(),
+                    para.layout.height(),
+                )),
+                _ => None,
+            })
+    } else {
+        None
+    };
 
     // Text shadows: draw offset copies beneath the text (hard shadow, no blur).
     let draw_runs =
@@ -306,7 +487,7 @@ pub fn draw_paragraph(
                     if let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item {
                         let run = glyph_run.run();
                         let style_idx = glyph_run.style_index() as usize;
-                        let brush = brush_override.unwrap_or_else(|| {
+                        let color_brush = brush_override.unwrap_or_else(|| {
                             styles
                                 .get(style_idx)
                                 .map(|s| s.brush.0)
@@ -317,11 +498,17 @@ pub fn draw_paragraph(
                         let baseline = glyph_run.baseline();
                         draw_decoration(scene, run, baseline, sk, shadow_base, true);
                         draw_decoration(scene, run, baseline, un, shadow_base, false);
+                        // With background-clip: text the glyphs carry the
+                        // gradient; otherwise the run's color brush.
+                        let glyph_brush: peniko::BrushRef<'_> = match clip_gradient.as_ref() {
+                            Some(g) => peniko::Brush::Gradient(g),
+                            None => peniko::Brush::Solid(color_brush),
+                        };
                         scene
                             .draw_glyphs(run.font())
                             .transform(shadow_base)
                             .font_size(run.font_size())
-                            .brush(&brush)
+                            .brush(glyph_brush)
                             .draw(
                                 peniko::Fill::NonZero,
                                 glyph_run.positioned_glyphs().map(|g| vello::Glyph {
@@ -504,8 +691,12 @@ fn paint_box_visuals(
             scene.fill(peniko::Fill::NonZero, transform, color, None, &rounded);
         }
         match &layer.image {
+            // background-clip: text paints the gradient through the glyphs
+            // (see draw_paragraph) instead of across the element box.
             Some(BackgroundImage::Gradient(g)) => {
-                paint_gradient(scene, g, geom, radius, transform, scroll);
+                if !style.background_clip_text {
+                    paint_gradient(scene, g, geom, radius, transform, scroll);
+                }
             }
             Some(BackgroundImage::Url(url)) => {
                 paint_bg_image(
@@ -688,6 +879,13 @@ fn paint_gradient(
 ) {
     let rect = Rect::new(0.0, 0.0, geom.w as f64, geom.h as f64);
     let rr = RoundedRect::from_rect(rect, radius.max(0.0) as f64);
+    let gradient = build_peniko_gradient(g, geom.w, geom.h);
+    let t = transform * Affine::translate(((geom.x + scroll.0) as f64, (geom.y + scroll.1) as f64));
+    scene.fill(peniko::Fill::NonZero, t, &gradient, None, &rr);
+}
+
+/// peniko gradient for a descriptor over a `w`×`h` box (local coordinates).
+pub fn build_peniko_gradient(g: &GradientDesc, w: f32, h: f32) -> peniko::Gradient {
     let mut stops = peniko::ColorStops::new();
     for (off, c) in &g.stops {
         stops.push(peniko::ColorStop {
@@ -700,8 +898,8 @@ fn paint_gradient(
             let theta = *angle as f64;
             let dx = theta.sin();
             let dy = -theta.cos();
-            let w = geom.w as f64;
-            let h = geom.h as f64;
+            let w = w as f64;
+            let h = h as f64;
             let l = (w * dx.abs() + h * dy.abs()) / 2.0;
             let cx_ = w / 2.0;
             let cy_ = h / 2.0;
@@ -712,30 +910,28 @@ fn paint_gradient(
         }
         GradientKind::Radial { .. } => {
             peniko::GradientKind::Radial(peniko::RadialGradientPosition {
-                start_center: kurbo::Point::new(geom.w as f64 / 2.0, geom.h as f64 / 2.0),
+                start_center: kurbo::Point::new(w as f64 / 2.0, h as f64 / 2.0),
                 start_radius: 0.0,
-                end_center: kurbo::Point::new(geom.w as f64 / 2.0, geom.h as f64 / 2.0),
-                end_radius: (geom.w.max(geom.h) / 2.0) as f32,
+                end_center: kurbo::Point::new(w as f64 / 2.0, h as f64 / 2.0),
+                end_radius: (w.max(h) / 2.0) as f32,
             })
         }
         GradientKind::Conic { angle } => {
             peniko::GradientKind::Sweep(peniko::SweepGradientPosition {
-                center: kurbo::Point::new(geom.w as f64 / 2.0, geom.h as f64 / 2.0),
+                center: kurbo::Point::new(w as f64 / 2.0, h as f64 / 2.0),
                 start_angle: *angle,
                 end_angle: *angle + std::f32::consts::TAU,
             })
         }
     };
-    let gradient = peniko::Gradient {
+    peniko::Gradient {
         kind,
         extend: peniko::Extend::Pad,
         interpolation_cs: g.interp,
         hue_direction: peniko::color::HueDirection::Shorter,
         interpolation_alpha_space: peniko::InterpolationAlphaSpace::Premultiplied,
         stops,
-    };
-    let t = transform * Affine::translate(((geom.x + scroll.0) as f64, (geom.y + scroll.1) as f64));
-    scene.fill(peniko::Fill::NonZero, t, &gradient, None, &rr);
+    }
 }
 
 fn clip_shape(cp: &ClipPath, geom: &BoxGeometry) -> Option<kurbo::BezPath> {
@@ -783,10 +979,15 @@ fn radius_px(style: &ComputedStyle, geom: &BoxGeometry) -> f32 {
         .fold(0.0f32, |a, b| a.max(b))
 }
 
+/// Transform origin in the SAME space paint fills geometry in — absolute
+/// layout px (element origin + the resolved offset). The offset alone pivoted
+/// every scale/rotate around the document origin: a hovered 22px checkbox at
+/// y=277 scaled toward (0,0) and jumped ~21px down-left (the "checkbox placed
+/// wrong" bug), and any rotated decoration wandered across the page.
 fn transform_origin_px(style: &ComputedStyle, geom: &BoxGeometry) -> (f32, f32) {
     (
-        style.transform_origin[0].resolve(geom.w),
-        style.transform_origin[1].resolve(geom.h),
+        geom.x + style.transform_origin[0].resolve(geom.w),
+        geom.y + style.transform_origin[1].resolve(geom.h),
     )
 }
 
@@ -802,7 +1003,7 @@ fn paint_form_control(
     style: &ComputedStyle,
     geom: &BoxGeometry,
     transform: Affine,
-    frame: &Frame,
+    scroll: (f32, f32),
 ) {
     let tag = cx.dom.node(node).tag();
     if tag != "input" && tag != "select" && tag != "progress" && tag != "textarea" {
@@ -821,8 +1022,8 @@ fn paint_form_control(
     let accent = style
         .accent_color
         .unwrap_or(peniko::Color::from_rgba8(0x3b, 0x82, 0xf6, 0xff));
-    let bx = (geom.x + frame.scroll.0) as f64;
-    let by = (geom.y + frame.scroll.1) as f64;
+    let bx = (geom.x + scroll.0) as f64;
+    let by = (geom.y + scroll.1) as f64;
     let w = geom.w as f64;
     let h = geom.h as f64;
     let control_layout = cx.layout.control_text.get(&node);
@@ -986,9 +1187,9 @@ fn paint_form_control(
                     owner: node,
                     layout: tlayout.clone(),
                     pos: (
-                        geom.x + frame.scroll.0 + style.padding[3].resolve(geom.w),
+                        geom.x + scroll.0 + style.padding[3].resolve(geom.w),
                         geom.y
-                            + frame.scroll.1
+                            + scroll.1
                             + style.padding[0].resolve(geom.w)
                             + ((h as f32
                                 - style.padding[0].resolve(geom.w)
@@ -998,9 +1199,10 @@ fn paint_form_control(
                                 .max(0.0),
                     ),
                     clamp: 1,
+                    pseudo: None,
                 };
-                para.pos.1 = (para.pos.1).max(geom.y + frame.scroll.1);
-                draw_paragraph(scene, &para, transform, style);
+                para.pos.1 = (para.pos.1).max(geom.y + scroll.1);
+                draw_paragraph(scene, &para, transform, style, (0.0, 0.0));
             }
             // Chevron.
             let cxp = bx + w - 12.0;
@@ -1022,7 +1224,7 @@ fn paint_form_control(
             let value = cx.values.get(&node).cloned().unwrap_or_default();
             let line_h = style.line_height_px();
             let text_y = geom.y
-                + frame.scroll.1
+                + scroll.1
                 + style.padding[0].resolve(geom.w)
                 + ((h as f32
                     - style.padding[0].resolve(geom.w)
@@ -1034,14 +1236,12 @@ fn paint_form_control(
                 let mut para = crate::layout::ParagraphPaint {
                     owner: node,
                     layout: tlayout.clone(),
-                    pos: (
-                        geom.x + frame.scroll.0 + style.padding[3].resolve(geom.w),
-                        text_y,
-                    ),
+                    pos: (geom.x + scroll.0 + style.padding[3].resolve(geom.w), text_y),
                     clamp: if tag == "textarea" { 0 } else { 1 },
+                    pseudo: None,
                 };
-                para.pos.1 = para.pos.1.max(geom.y + frame.scroll.1);
-                draw_paragraph(scene, &para, transform, style);
+                para.pos.1 = para.pos.1.max(geom.y + scroll.1);
+                draw_paragraph(scene, &para, transform, style, (0.0, 0.0));
                 // Caret at the end of the value while focused.
                 if focused {
                     let caret_color = style.caret_color.unwrap_or(style.color).with_alpha(1.0);
@@ -1138,9 +1338,10 @@ pub fn paint_popup(
                 (row.y0 + (row_h - (st.font_size * 1.2) as f64) / 2.0) as f32,
             ),
             clamp: 1,
+            pseudo: None,
         };
         para.pos.1 = para.pos.1.max((row.y0 + 3.0) as f32);
-        draw_paragraph(scene, &para, Affine::IDENTITY, &st);
+        draw_paragraph(scene, &para, Affine::IDENTITY, &st, (0.0, 0.0));
         hit.push(HitBox {
             node: *node,
             rect: row,

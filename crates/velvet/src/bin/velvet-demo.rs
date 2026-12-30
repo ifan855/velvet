@@ -10,12 +10,12 @@ fn main() -> Result<(), String> {
         .nth(1)
         .unwrap_or_else(|| "hero".to_string());
     let html_name = match which.as_str() {
-        "hero" | "cards" | "controls" => format!("demo/{}.html", which),
+        // Any bundled page: by asset name (hero, 04-forms, …) or path.
         other => {
             if other.ends_with(".html") {
                 format!("demo/{}", other)
             } else {
-                return Err(format!("unknown demo: {} (hero|cards|controls)", other));
+                format!("demo/{}.html", other)
             }
         }
     };

@@ -235,9 +235,9 @@ pub fn substitute_vars(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Op
         return Some(raw.to_string());
     }
     let mut out = String::with_capacity(raw.len());
-    let parser = Parser::new(raw);
+    let mut parser = Parser::new(raw);
     let mut cycle = false;
-    walk(parser, &mut out, lookup, 0, &mut cycle);
+    walk(&mut parser, &mut out, lookup, 0, &mut cycle);
     if cycle {
         None
     } else {
@@ -246,7 +246,7 @@ pub fn substitute_vars(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Op
 }
 
 fn walk(
-    mut parser: Parser,
+    parser: &mut Parser,
     out: &mut String,
     lookup: &dyn Fn(&str) -> Option<String>,
     depth: usize,
@@ -289,11 +289,13 @@ fn walk(
             match lookup(&name) {
                 Some(v) => {
                     // The substituted value may itself contain var().
-                    walk(Parser::new(&v), out, lookup, depth + 1, cycle);
+                    let mut sub = Parser::new(&v);
+                    walk(&mut sub, out, lookup, depth + 1, cycle);
                 }
                 None => {
                     if let Some(fb) = fallback {
-                        walk(Parser::new(&fb), out, lookup, depth + 1, cycle);
+                        let mut sub = Parser::new(&fb);
+                        walk(&mut sub, out, lookup, depth + 1, cycle);
                     } else {
                         *cycle = true; // invalid at computed-value time
                         return;
@@ -301,13 +303,16 @@ fn walk(
                 }
             }
         } else if is_nested {
-            // Copy nested functions verbatim (gradients, calc, etc.)
+            // Recurse into nested functions/blocks (gradients, calc, rgb(…))
+            // so var() references inside them are substituted too — copying
+            // the block verbatim left `linear-gradient(135deg, var(--a),
+            // var(--b))` unsubstituted and dropped the whole declaration.
+            out.push_str(&text);
             let _ = parser.parse_nested_block(|inner| {
-                while inner.next_including_whitespace_and_comments().is_ok() {}
+                walk(inner, out, lookup, depth + 1, cycle);
                 Ok::<(), cssparser::ParseError<()>>(())
             });
-            let full = parser.slice_from(before).to_string();
-            out.push_str(&full);
+            out.push(')');
         } else {
             out.push_str(&text);
         }
@@ -896,6 +901,10 @@ fn parse_declaration_inner(
         Opacity | FlexGrow | FlexShrink | Perspective => {
             parse_number(raw.trim()).map(ParsedValue::Num)
         }
+        // keyword-valued extras
+        BackgroundClip | WebkitBackgroundClip => {
+            Some(ParsedValue::Keyword(raw.trim().to_ascii_lowercase()))
+        }
         // colors
         Color | BackgroundColor | OutlineColor | CaretColor | AccentColor | TextDecorationColor
         | ScrollbarColor => parse_color_str(raw, env).map(ParsedValue::Color),
@@ -1285,6 +1294,15 @@ fn parse_background_shorthand(raw: &str, env: &ValueEnv) -> Option<ParsedValue> 
                 if !u.is_empty() {
                     image = Some(BackgroundImage::Url(u));
                 }
+            }
+        }
+        // A whole-segment color comes FIRST: `oklch(0.98 0 0)` contains bare
+        // `0` components that would otherwise be mistaken for position
+        // lengths, dropping the color and leaving an empty (invisible) layer.
+        if image.is_none() {
+            if let Some(c) = parse_color_str(&rest, env) {
+                color = Some(c);
+                continue;
             }
         }
         // Position keywords/lengths from the remaining words.
