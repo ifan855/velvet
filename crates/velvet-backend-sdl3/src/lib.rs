@@ -2,7 +2,9 @@
 //!
 //! The backend owns the frame loop: pump SDL events, tick the engine (which
 //! advances the animation clock and re-lays-out when dirty), record the Vello
-//! scene, render it to the swapchain and present. DPR-aware, Vulkan/Metal/GL.
+//! scene, render it to the swapchain and present. While animations run the
+//! loop targets `VELVET_MAX_FPS` (clamped 10..=120, default 60) instead of
+//! every frame the GPU can manage. DPR-aware, Vulkan/Metal/GL.
 
 use velvet_core::Document;
 
@@ -308,8 +310,7 @@ pub fn run_window_with_events(
         let needs_repaint = doc.tick(now);
         if needs_repaint {
             scene.reset();
-            doc.render(&mut scene);
-            // The scene is authored in CSS px; scale it into the
+            doc.render(&mut scene);            // The scene is authored in CSS px; scale it into the
             // device-pixel target (identity at dpr 1).
             let scaled;
             let render_scene: &vello::Scene = if (dpr - 1.0).abs() > f32::EPSILON {
@@ -353,7 +354,19 @@ pub fn run_window_with_events(
             queue.present(surface_tex);
             last_frame = now;
         }
-        std::thread::sleep(std::time::Duration::from_millis(8));
+        // Pump cadence: while the document is animating, target the configured
+        // frame interval (VELVET_MAX_FPS, default 60 fps) instead of pushing
+        // every frame the GPU can manage — CSS animations gain nothing from
+        // 90-120 fps and the extra presents cost GPU/battery (and can tear
+        // while the compositor resizes the surface). When idle this stays a
+        // cheap 8 ms event poll.
+        if doc.is_animating() {
+            let spent = start.elapsed().as_secs_f64() - last_frame;
+            let wait = (velvet_core::frame_interval_secs() - spent).max(0.0);
+            std::thread::sleep(std::time::Duration::from_secs_f64(wait));
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
     }
     Ok(())
 }

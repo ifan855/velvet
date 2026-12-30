@@ -2345,9 +2345,19 @@ fn parse_track(parser: &mut Parser, env: &ValueEnv) -> Option<Track> {
     parser.skip_whitespace();
     let tok = parser.next().ok()?;
     Some(match tok {
-        cssparser::Token::Dimension { value, .. } => Track::Px(*value as f32),
+        cssparser::Token::Dimension { value, ref unit, .. } => {
+            if unit.eq_ignore_ascii_case("fr") {
+                // `1fr` is a Dimension token with the unit "fr" — treating it
+                // as a length turned every flexible grid track into 1px.
+                Track::Fr(*value as f32)
+            } else {
+                Track::Px(*value as f32)
+            }
+        }
         cssparser::Token::Percentage { unit_value, .. } => Track::Pct(*unit_value as f32),
-        cssparser::Token::Number { value, .. } => Track::Fr(*value as f32),
+        // A bare number in a track list is only valid as the special-case
+        // unitless zero (`minmax(0, 1fr)`); cssparser reports it as Number.
+        cssparser::Token::Number { value, .. } => Track::Px(*value as f32),
         cssparser::Token::Ident(ref id) => {
             let l = id.to_ascii_lowercase();
             match l.as_str() {

@@ -85,7 +85,7 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
         .element_children(cx.dom.document)
         .next()
         .unwrap_or(cx.dom.document);
-    let root_tn = build_subtree(cx, &mut tree, root_el, &mut node_map);
+    let root_tn = build_subtree(cx, &mut tree, root_el, &mut node_map, None);
 
     let dom: &crate::dom::Dom = cx.dom;
     let styles: &HashMap<NodeId, ComputedStyle> = cx.styles;
@@ -103,7 +103,21 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
         }
         let meta = match ctx {
             Some(m) => m,
-            None => return LayoutOutput::HIDDEN,
+            // No leaf context = an empty box (thumb, swatch, dot...). It is
+            // NOT hidden: style-derived definite sizes still apply (percent
+            // width, aspect-ratio, explicit dimensions). Returning
+            // `LayoutOutput::HIDDEN` here collapsed every empty element to
+            // 0x0.
+            None => {
+                return LayoutOutput::from_sizes_and_baselines(
+                    Size {
+                        width: input.known_dimensions.width.unwrap_or(0.0),
+                        height: input.known_dimensions.height.unwrap_or(0.0),
+                    },
+                    ScrollableOverflow::ZERO,
+                    Baselines::NONE,
+                )
+            }
         };
         match meta {
             LeafMeta::Paragraph { run, .. } => {
@@ -121,23 +135,43 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
                         Baselines::NONE,
                     );
                 }
-                let max_w = match input.available_space.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    AvailableSpace::MaxContent => None,
-                    AvailableSpace::MinContent => Some(0.0),
+                // Wrap at the box's known width when taffy provides one (its
+                // contract for text measures — the box WILL be that wide, and
+                // the height we return must match text wrapped inside it).
+                // Otherwise fall back to the available space: definite wraps,
+                // MaxContent measures the unwrapped line, MinContent asks for
+                // the smallest-word width (wrap at 0 = one word per line).
+                let max_w = match input.known_dimensions.width {
+                    Some(kw) => Some(kw),
+                    None => match input.available_space.width {
+                        AvailableSpace::Definite(w) => Some(w),
+                        AvailableSpace::MaxContent => None,
+                        AvailableSpace::MinContent => Some(0.0),
+                    },
                 };
                 // Text is measured at scale 1.0: taffy space, the scene and
                 // the text layouts all share CSS px units (the backend scales
                 // the scene by the device DPR at render time). The wrap
                 // constraint `max_w` is passed through in the same units.
                 let layout = text_engine.build_layout_runs(&cs, &runs, 1.0, max_w);
-                let h = layout.height();
+                let mut h = layout.height();
                 let w = layout.width();
+                // line-clamp caps the BOX height too (paint truncates lines).
+                if cs.line_clamp > 0 {
+                    let line_h = cs.line_height_px().max(1.0);
+                    h = h.min(line_h * cs.line_clamp as f32);
+                }
                 let baseline = first_baseline(&layout).unwrap_or(h);
+                // Style-derived definite sizes (explicit width/height) win
+                // over the content-measured size — taffy hands them to the
+                // measure function and otherwise uses whatever we return.
+                // Content sizes are ceiled so taffy's integer rounding can
+                // never shrink a box below the text that has to fit in it
+                // (a floored width re-wrapped one-line headings mid-word).
                 LayoutOutput::from_sizes_and_baselines(
                     Size {
-                        width: w,
-                        height: h,
+                        width: input.known_dimensions.width.unwrap_or(w.ceil()),
+                        height: input.known_dimensions.height.unwrap_or(h.ceil()),
                     },
                     ScrollableOverflow::ZERO,
                     Baselines {
@@ -421,9 +455,21 @@ fn build_subtree(
     tree: &mut TaffyTree<LeafMeta>,
     node: NodeId,
     node_map: &mut HashMap<NodeId, TaffyNodeId>,
+    clamp_w: Option<f32>,
 ) -> TaffyNodeId {
     let style = cx.styles.get(&node).cloned().unwrap_or_default();
     let basis = (cx.viewport_w, cx.viewport_h);
+
+    // css-flexbox §4 / css-grid: children of a flex/grid container are
+    // blockified — inline-level children become independent items instead of
+    // merging into one shared paragraph run (which collapsed flex gaps,
+    // `margin-left: auto` and per-item alignment).
+    let blockify = matches!(
+        style.display,
+        VDisplay::Flex | VDisplay::InlineFlex | VDisplay::Grid | VDisplay::InlineGrid
+    );
+    // Cross-axis fit-content clamp to hand down to this node's children.
+    let child_clamp = child_cross_clamp(cx, &style, clamp_w);
 
     // Classify children into block / paragraph / image specs.
     // `display: contents` promotes the element's children; closed <details>
@@ -435,10 +481,12 @@ fn build_subtree(
     while let Some(child) = worklist.pop() {
         let cdata = cx.dom.node(child);
         match &cdata.data {
-            crate::dom::NodeData::Text(t) => {
-                if !t.trim().is_empty() {
-                    inline_run.push(child);
-                }
+            crate::dom::NodeData::Text(_) => {
+                // Whitespace-only text nodes matter BETWEEN inline elements
+                // ("<b>Issue 04</b> <i>Vol. II</i>" keeps its space); runs
+                // that end up with no non-whitespace text are dropped by
+                // `flush_inline_spec`.
+                inline_run.push(child);
             }
             crate::dom::NodeData::Element(_) => {
                 let cs = cx.styles.get(&child).cloned().unwrap_or_default();
@@ -460,16 +508,20 @@ fn build_subtree(
                     }
                     continue;
                 }
-                if cs.display == VDisplay::Inline {
+                if cs.display == VDisplay::Inline && !blockify {
                     inline_run.push(child);
                     continue;
                 }
-                // Block-level: flush the pending inline run.
+                // Block-level (or blockified inline): flush the pending run.
                 flush_inline_spec(cx, node, &mut inline_run, &mut specs);
                 let is_img = cx.dom.node(child).tag() == "img";
                 if is_img {
                     specs.push(ChildSpec::Image(child, cs));
                 } else {
+                    // Block-level, or a blockified inline child of a flex/grid
+                    // container: its own subtree — the child keeps its box
+                    // (background, border, padding) and its text becomes its
+                    // own paragraph leaf.
                     specs.push(ChildSpec::Block(child, cs));
                 }
             }
@@ -534,7 +586,7 @@ fn build_subtree(
     for spec in &specs {
         match spec {
             ChildSpec::Block(id, _) => {
-                let tn = build_subtree(cx, tree, *id, node_map);
+                let tn = build_subtree(cx, tree, *id, node_map, child_clamp);
                 taffy_children.push(tn);
             }
             ChildSpec::Image(id, cs) => {
@@ -548,7 +600,7 @@ fn build_subtree(
                 let intrinsic = cx.image_sizes.get(&src).copied();
                 let tn = tree
                     .new_leaf_with_context(
-                        to_taffy_style(cs, basis, false),
+                        apply_cross_clamp(to_taffy_style(cs, basis, false), cs, child_clamp),
                         LeafMeta::Image {
                             owner: *id,
                             intrinsic,
@@ -559,7 +611,11 @@ fn build_subtree(
                 taffy_children.push(tn);
             }
             ChildSpec::Paragraph(run, owner_style) => {
-                let mut st = to_taffy_style(owner_style, basis, false);
+                let mut st = apply_cross_clamp(
+                    to_taffy_style(owner_style, basis, false),
+                    owner_style,
+                    child_clamp,
+                );
                 st.display = taffy::Display::Block;
                 // The leaf IS the container's inline content, not a box of its
                 // own: box spacing (margin/padding/border) belongs to the
@@ -615,12 +671,75 @@ fn build_subtree(
 
     let tn = tree
         .new_with_children(
-            to_taffy_style(&parent_style_final, basis, false),
+            apply_cross_clamp(
+                to_taffy_style(&parent_style_final, basis, false),
+                &style,
+                clamp_w,
+            ),
             &taffy_children,
         )
         .expect("container node");
     node_map.insert(node, tn);
     tn
+}
+
+/// Cross-axis (width) fit-content clamp handed to the children of a container.
+///
+/// css-flexbox §9.4.4: a flex item whose cross size is `auto` and whose cross
+/// alignment is not `stretch` resolves to **fit-content** — min(max-content,
+/// available cross space). Taffy sizes such items at plain max-content (it
+/// only stretches on `stretch`), which blew centered cards out to their
+/// unwrapped text width (a 280px viewport rendered a 596px hero card). The
+/// same clamp applies to grid items in content-sized tracks. Expressed as a
+/// max-width on the item so explicit widths still win.
+fn child_cross_clamp(
+    cx: &LayoutInputCx,
+    parent: &ComputedStyle,
+    parent_clamp: Option<f32>,
+) -> Option<f32> {
+    use crate::style::FlexDirection as FD;
+    let is_column_flex = matches!(parent.display, VDisplay::Flex | VDisplay::InlineFlex)
+        && matches!(parent.flex_direction, FD::Column | FD::ColumnReverse)
+        && !matches!(parent.align_items, crate::style::AlignKeyword::Stretch);
+    let is_grid = matches!(parent.display, VDisplay::Grid | VDisplay::InlineGrid);
+    if !is_column_flex && !is_grid {
+        return None;
+    }
+    let mut outer = cx.viewport_w;
+    if let Length::Px(v) = parent.width {
+        outer = outer.min(v);
+    }
+    if let Length::Px(v) = parent.max_width {
+        outer = outer.min(v);
+    }
+    if let Some(rc) = parent_clamp {
+        outer = outer.min(rc);
+    }
+    let inner = outer
+        - parent.padding[3].resolve(cx.viewport_w)
+        - parent.padding[1].resolve(cx.viewport_w)
+        - parent.border_width[3]
+        - parent.border_width[1];
+    Some(inner.max(0.0))
+}
+
+/// Cap an auto-width taffy style at `clamp_w` (fit-content clamp).
+fn apply_cross_clamp(
+    mut st: taffy::Style,
+    s: &ComputedStyle,
+    clamp_w: Option<f32>,
+) -> taffy::Style {
+    let Some(w) = clamp_w else { return st };
+    if matches!(s.width, Length::Auto) {
+        // No public variant access on LengthPercentageAuto: resolve instead —
+        // Some(v) = a concrete cap already set, None = auto (no cap).
+        st.max_size.width = match st.max_size.width.resolve_to_option(w, |_, b| b) {
+            Some(v) if v > w => LengthPercentageAuto::length(w),
+            Some(_) => st.max_size.width,
+            None => LengthPercentageAuto::length(w),
+        };
+    }
+    st
 }
 
 /// Flush the pending inline run as a paragraph spec (style = owner's).
@@ -633,9 +752,14 @@ fn flush_inline_spec(
     if run.is_empty() {
         return;
     }
-    let has_text = run
-        .iter()
-        .any(|&n| cx.dom.node(n).is_text() || has_inline_text(cx.dom, n));
+    let has_text = run.iter().any(|&n| {
+        let d = cx.dom.node(n);
+        if d.is_text() {
+            !d.text().map(|t| t.trim().is_empty()).unwrap_or(true)
+        } else {
+            has_inline_text(cx.dom, n)
+        }
+    });
     let run_taken = std::mem::take(run);
     if !has_text {
         return;
@@ -723,15 +847,21 @@ pub fn collect_inline_pieces(
         }
         merged.push(piece);
     }
-    if let Some(InlinePiece::Text { text, .. }) = merged.first_mut() {
-        // Collapse modes trim the leading space at line starts; pre modes keep it.
-        if matches!(
-            ws,
-            VWhiteSpace::Normal | VWhiteSpace::Nowrap | VWhiteSpace::PreLine
-        ) {
+    if matches!(
+        ws,
+        VWhiteSpace::Normal | VWhiteSpace::Nowrap | VWhiteSpace::PreLine
+    ) {
+        // Collapse modes trim the run-edge spaces (line start/end); pre modes
+        // keep them.
+        if let Some(InlinePiece::Text { text, .. }) = merged.first_mut() {
             *text = text.trim_start_matches(' ').to_string();
         }
+        if let Some(InlinePiece::Text { text, .. }) = merged.last_mut() {
+            *text = text.trim_end_matches(' ').to_string();
+        }
     }
+    // Drop pieces emptied by the trimming (and empty whitespace-only runs).
+    merged.retain(|p| !matches!(p, InlinePiece::Text { text, .. } if text.is_empty()));
     merged
 }
 

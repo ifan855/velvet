@@ -1040,15 +1040,6 @@ fn parse_media_query_list(
             Ok(t) => t,
             Err(_) => break,
         };
-        eprintln!(
-            "MQ tok kind: {}",
-            match &tok {
-                cssparser::Token::ParenthesisBlock => "PAREN",
-                cssparser::Token::Comma => "COMMA",
-                cssparser::Token::Ident(_) => "IDENT",
-                _ => "OTHER",
-            }
-        );
         match tok {
             cssparser::Token::Comma => {
                 if let Some(q) = current.take() {
@@ -1068,7 +1059,6 @@ fn parse_media_query_list(
             cssparser::Token::ParenthesisBlock => {
                 let _ = input.parse_nested_block(|inner| {
                     if let Some(f) = parse_media_feature(inner) {
-                        eprintln!("MQ feature ok: {:?}", f.kind);
                         let q = current.get_or_insert_with(|| MediaQuery {
                             negated: false,
                             features: Vec::new(),

@@ -23,6 +23,12 @@ pub type TextLayout = parley::Layout<TextBrush>;
 pub struct TextEngine {
     pub font_cx: parley::FontContext,
     pub layout_cx: parley::LayoutContext<TextBrush>,
+    /// First non-generic family ever registered — the last-resort fallback so
+    /// pages referencing only generic families still resolve to a bundled
+    /// font (without this, `font-family: sans-serif` text renders zero-width
+    /// on platforms where fontique has no system fonts to resolve through,
+    /// e.g. Android).
+    first_family: Option<String>,
 }
 
 impl Default for TextEngine {
@@ -31,22 +37,56 @@ impl Default for TextEngine {
     }
 }
 
+/// The CSS generic family keyword matching `family`, if any.
+fn generic_family_of(family: &str) -> Option<fontique::GenericFamily> {
+    use fontique::GenericFamily as G;
+    let f = family.trim().to_ascii_lowercase();
+    Some(match f.as_str() {
+        "serif" => G::Serif,
+        "sans-serif" => G::SansSerif,
+        "monospace" => G::Monospace,
+        "cursive" => G::Cursive,
+        "fantasy" => G::Fantasy,
+        "system-ui" | "-apple-system" => G::UiSansSerif,
+        "ui-serif" => G::UiSerif,
+        "ui-monospace" => G::UiMonospace,
+        _ => return None,
+    })
+}
+
 impl TextEngine {
     pub fn new() -> Self {
         TextEngine {
             font_cx: parley::FontContext::new(),
             layout_cx: parley::LayoutContext::new(),
+            first_family: None,
         }
     }
 
     /// Register a font blob (family name taken from the font metadata).
     pub fn register_font(&mut self, bytes: Vec<u8>) -> bool {
         let blob: peniko::Blob<u8> = peniko::Blob::new(Arc::new(bytes));
-        !self
-            .font_cx
-            .collection
-            .register_fonts(blob, None)
-            .is_empty()
+        let registered = self.font_cx.collection.register_fonts(blob, None);
+        let mut any = false;
+        for (fid, _infos) in &registered {
+            any = true;
+            let name = self
+                .font_cx
+                .collection
+                .family_name(*fid)
+                .unwrap_or_default()
+                .to_string();
+            // A font registered under a generic name stands in for it.
+            if let Some(g) = generic_family_of(&name) {
+                self.font_cx
+                    .collection
+                    .append_generic_families(g, std::iter::once(*fid));
+            }
+            if self.first_family.is_none() && generic_family_of(&name).is_none() {
+                self.first_family = Some(name);
+            }
+        }
+        any
     }
 
     /// Register a font blob with a family override (for @font-face).
@@ -58,11 +98,28 @@ impl TextEngine {
             weight: weight.map(fontique::FontWeight::new),
             ..Default::default()
         };
-        !self
+        let registered = self
             .font_cx
             .collection
-            .register_fonts(blob, Some(override_))
-            .is_empty()
+            .register_fonts(blob, Some(override_));
+        let mut any = false;
+        for (fid, _) in &registered {
+            any = true;
+            // Bind the CSS generic keyword to this family so `font-family:
+            // sans-serif` (and friends) resolve even when fontique has no
+            // platform fonts to route the generic through. Registering a
+            // family *named* "sans-serif" alone does not do this — fontique
+            // resolves generics through its generic-family map, not by name.
+            if let Some(g) = generic_family_of(family) {
+                self.font_cx
+                    .collection
+                    .append_generic_families(g, std::iter::once(*fid));
+            }
+        }
+        if self.first_family.is_none() && generic_family_of(family).is_none() {
+            self.first_family = Some(family.to_string());
+        }
+        any
     }
 
     /// Build a laid-out paragraph for `text` with the given computed style.
@@ -97,11 +154,23 @@ impl TextEngine {
             .layout_cx
             .ranged_builder(&mut self.font_cx, &text, scale, true);
         // font-family: CSS-format source list (generics parsed by parlance).
-        let family_src = if base.font_family.is_empty() {
-            "sans-serif".to_string()
+        // The first registered family is appended as the last-resort fallback:
+        // when the author list resolves to nothing (e.g. a generic keyword
+        // with no bound alias and no platform fonts), the text would otherwise
+        // be shaped with zero width — invisible text — instead of falling
+        // back to the bundled font.
+        let mut families: Vec<String> = if base.font_family.is_empty() {
+            vec!["sans-serif".to_string()]
         } else {
-            base.font_family.join(", ")
+            base.font_family.clone()
         };
+        if let Some(fallback) = &self.first_family {
+            let has_it = families.iter().any(|f| f.eq_ignore_ascii_case(fallback));
+            if !has_it {
+                families.push(fallback.clone());
+            }
+        }
+        let family_src = families.join(", ");
         builder.push_default(StyleProperty::FontFamily(parlance::FontFamily::Source(
             std::borrow::Cow::Owned(family_src),
         )));

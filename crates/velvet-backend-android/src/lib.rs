@@ -20,19 +20,26 @@
 //! **on demand**: the loop renders only when the engine reports work (dirty
 //! style/layout/paint or an in-flight animation) and *blocks on OS events*
 //! when the document is fully idle — a static screen costs zero GPU work and
-//! ~zero CPU. Vello rasterizes through compute shaders, so frames go into an
-//! intermediate storage-bound texture and are then blitted onto the surface
-//! (swapchain images can't take a storage binding on most devices — see
-//! `create_target`). The engine is authored in CSS px (`set_viewport` takes
-//! CSS px, input is converted from window px); the CSS-px scene is scaled by
-//! the device DPR into the device-sized target each frame.
+//! ~zero CPU. While animations run the loop targets the configured frame
+//! interval (`VELVET_MAX_FPS` env, clamped 10..=120, default **60** fps)
+//! instead of pushing every present the GPU can manage — CSS animations gain
+//! nothing above that, and rapid-fire presents while the compositor animates
+//! the window surface (notification panel closing over the app) can surface
+//! as racing black-line tearing. Vello rasterizes through compute shaders, so
+//! frames go into an intermediate storage-bound texture and are then blitted
+//! onto the surface (swapchain images can't take a storage binding on most
+//! devices — see `create_target`). The engine is authored in CSS px
+//! (`set_viewport` takes CSS px, input is converted from window px); the
+//! CSS-px scene is scaled by the device DPR into the device-sized target each
+//! frame.
 //!
 //! # Startup + resume
 //!
 //! GPU setup is two phases so the app is visibly alive within a few hundred
 //! ms: adapter/device/surface first (a solid placeholder frame is presented
 //! immediately), then the vello renderer — whose driver-compiled compute
-//! pipelines dominate launch time — built afterwards, seeded from a
+//! pipelines dominate launch time — built **on a worker thread** (the event
+//! loop keeps pumping input and lifecycle events meanwhile), seeded from a
 //! **persisted driver pipeline cache** (Android GPUs don't cache compiled
 //! pipelines across process runs; `wgpu::util::pipeline_cache_key`-named
 //! file in internal storage, written atomically after each build; the device
@@ -790,36 +797,105 @@ mod android {
     /// persisted driver pipeline cache when one exists for this adapter —
     /// on Android the GPU driver does not cache compiled pipelines between
     /// runs, so this turns multi-second repeat launches into fast ones.
-    fn build_renderer(gfx: &mut Gfx, app: &AndroidApp) -> Result<(), String> {
-        let cache = gfx.cache_key.as_deref().and_then(|key| {
-            let cache = load_pipeline_cache(app, &gfx.device, key)?;
+    ///
+    /// Runs on a **worker thread** (all inputs are owned clones): compiling
+    /// vello's ~40 compute pipelines blocks for seconds on first launch, and
+    /// doing that inline froze the event loop — no input, no lifecycle
+    /// handling, just the placeholder frame. Off-thread the loop keeps
+    /// pumping and the result is collected on the next iteration.
+    fn build_renderer(
+        device: wgpu::Device,
+        cache_key: Option<String>,
+        app: AndroidApp,
+    ) -> Result<vello::Renderer, String> {
+        let cache = cache_key.as_deref().and_then(|key| {
+            let cache = load_pipeline_cache(&app, &device, key)?;
             log::info!("velvet: loaded persisted GPU pipeline cache '{key}'");
             Some(cache)
         });
         let started = Instant::now();
-        let renderer = vello::Renderer::new(
-            &gfx.device,
-            vello::RendererOptions {
-                use_cpu: false,
-                // The engine only ever paints with `AaConfig::Area`; building
-                // the MSAA pipeline variants would add several seconds of
-                // driver shader compilation to startup on Android GPUs.
-                antialiasing_support: vello::AaSupport::area_only(),
-                num_init_threads: None,
-                pipeline_cache: cache.clone(),
-            },
-        )
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            vello::Renderer::new(
+                &device,
+                vello::RendererOptions {
+                    use_cpu: false,
+                    // The engine only ever paints with `AaConfig::Area`;
+                    // building the MSAA pipeline variants would add several
+                    // seconds of driver shader compilation to startup.
+                    antialiasing_support: vello::AaSupport::area_only(),
+                    num_init_threads: None,
+                    pipeline_cache: cache.clone(),
+                },
+            )
+        }))
+        .map_err(|p| format!("panic: {}", panic_msg(&p)))?
         .map_err(|e| e.to_string())?;
         log::info!(
             "velvet: vello renderer ready in {:.2}s",
             started.elapsed().as_secs_f64()
         );
-        gfx.renderer = Some(renderer);
         // Persist the (possibly fresh) cache for the next launch.
-        if let (Some(key), Some(cache)) = (&gfx.cache_key, &cache) {
-            save_pipeline_cache(app, key, cache);
+        if let (Some(key), Some(cache)) = (&cache_key, &cache) {
+            save_pipeline_cache(&app, key, cache);
         }
-        Ok(())
+        Ok(built)
+    }
+
+    /// Kick off (or collect) the background vello renderer build.
+    /// Returns `Ok(Some(renderer))` when a build just finished successfully.
+    fn poll_renderer_build(
+        gfx: &mut Gfx,
+        app: &AndroidApp,
+        state: &mut Option<std::sync::mpsc::Receiver<Result<vello::Renderer, String>>>,
+        attempts: &mut u32,
+        next_attempt: &mut Option<Instant>,
+    ) -> Result<Option<vello::Renderer>, bool> {
+        // Collect a finished build.
+        if let Some(rx) = state {
+            match rx.try_recv() {
+                Ok(Ok(renderer)) => {
+                    *state = None;
+                    return Ok(Some(renderer));
+                }
+                Ok(Err(err)) => {
+                    *state = None;
+                    *attempts += 1;
+                    log::error!(
+                        "vello renderer creation failed (attempt {*attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
+                    );
+                    return Err(*attempts >= MAX_SETUP_ATTEMPTS);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    // The worker died without a result (thread aborted).
+                    *state = None;
+                    *attempts += 1;
+                    log::error!(
+                        "vello renderer build worker died (attempt {*attempts}/{MAX_SETUP_ATTEMPTS})"
+                    );
+                    return Err(*attempts >= MAX_SETUP_ATTEMPTS);
+                }
+            }
+        }
+        // Spawn a new build when the backoff allows it.
+        if let Some(t) = next_attempt {
+            if Instant::now() < *t {
+                return Ok(None);
+            }
+            *next_attempt = None;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let device = gfx.device.clone();
+        let cache_key = gfx.cache_key.clone();
+        let app = app.clone();
+        std::thread::Builder::new()
+            .name("velvet-shader-build".into())
+            .spawn(move || {
+                let _ = tx.send(build_renderer(device, cache_key, app));
+            })
+            .ok();
+        *state = Some(rx);
+        Ok(None)
     }
 
     /// Load the persisted driver pipeline cache for `key`, if any.
@@ -892,6 +968,8 @@ mod android {
         g: &mut Gfx,
         probe: &BackendProbe,
         window: &W,
+        win_w: u32,
+        win_h: u32,
     ) -> Result<(), String> {
         let raw_window_handle = window.window_handle().map_err(|e| e.to_string())?.as_raw();
         let raw_display_handle = RawDisplayHandle::Android(AndroidDisplayHandle::new());
@@ -922,8 +1000,25 @@ mod android {
             g.format = format;
             g.blitter = wgpu::util::TextureBlitter::new(&g.device, format);
         }
+        // Resize the intermediate target to the CURRENT window size before
+        // configuring: configuring the surface at the stale pre-suspend size
+        // and presenting into it while the compositor animates the window
+        // (notification panel closing) showed racing black-line artifacts.
+        resize_gfx_no_configure(g, win_w, win_h);
         configure(g);
         Ok(())
+    }
+
+    /// Like `resize_gfx` but without reconfiguring the surface (used on the
+    /// resume path before the fresh surface is configured).
+    fn resize_gfx_no_configure(g: &mut Gfx, w: u32, h: u32) {
+        let size = (w.max(1), h.max(1));
+        if size != g.size {
+            g.size = size;
+            let (target, target_view) = create_target(&g.device, size);
+            g.target = target;
+            g.target_view = target_view;
+        }
     }
 
     /// Describe a panic payload for logging (driver code may panic through
@@ -1005,6 +1100,13 @@ mod android {
         // Render one frame even when the engine reports nothing dirty (after
         // surface re-attachment the fresh window has no content yet).
         let mut force_repaint = false;
+        // Background vello renderer build: `Some(rx)` while a worker compiles
+        // shader pipelines. The main loop keeps pumping input + lifecycle
+        // events meanwhile (the placeholder frame carries the screen).
+        let mut renderer_build: Option<std::sync::mpsc::Receiver<Result<vello::Renderer, String>>> =
+            None;
+        let mut renderer_build_attempts = 0u32;
+        let mut renderer_build_next: Option<Instant> = None;
 
         // Touch state for drag-to-scroll + tap disambiguation.
         let mut finger_down = false;
@@ -1032,10 +1134,18 @@ mod android {
                 // (InitWindow wakes the whole pipeline).
                 None
             } else if gfx.as_ref().unwrap().renderer.is_none() {
-                // Placeholder phase: the vello renderer is still being built.
-                Some(Duration::from_millis(8))
+                // Placeholder phase: the vello renderer compiles on a worker
+                // thread. Events (input, lifecycle) wake the looper instantly
+                // regardless of this timeout; it only bounds the idle wait.
+                Some(Duration::from_millis(16))
             } else if doc.as_ref().map(|d| d.is_busy()).unwrap_or(true) {
-                Some(Duration::from_millis(8))
+                // Animation frame pump: target the configured frame interval
+                // (VELVET_MAX_FPS, default 60) rather than every frame the GPU
+                // can manage — CSS animations gain nothing above that, the
+                // extra presents cost battery, and rapid-fire presents while
+                // the compositor resizes the surface (notification panel
+                // closing) can surface as racing-line tearing artifacts.
+                Some(Duration::from_secs_f64(velvet_core::frame_interval_secs()))
             } else {
                 match doc.as_ref().and_then(|d| d.next_wake(now)) {
                     Some(t) => Some(Duration::from_secs_f64((t - now).clamp(0.004, 1.0))),
@@ -1147,6 +1257,10 @@ mod android {
                     // The device died while we were away — nothing warm to
                     // attach; fall through to a full re-initialization.
                     gfx = None;
+                    // A stale build result belongs to the dead GPU stack — drop it.
+                    renderer_build = None;
+                    renderer_build_attempts = 0;
+                    renderer_build_next = None;
                 }
                 if let Some(g) = gfx.as_mut() {
                     let probe_ix = g.probe_ix;
@@ -1157,7 +1271,7 @@ mod android {
                             let window = app
                                 .native_window()
                                 .ok_or_else(|| "no native window after InitWindow")?;
-                            attach_surface(g, probe, &window)
+                            attach_surface(g, probe, &window, window.width().max(1) as u32, window.height().max(1) as u32)
                         });
                     match attached {
                         Ok(()) => {
@@ -1175,6 +1289,10 @@ mod android {
                                 "velvet: surface re-attach failed ({err}) — full GPU re-init"
                             );
                             gfx = None;
+                            // A stale build result belongs to the dead GPU stack — drop it.
+                            renderer_build = None;
+                            renderer_build_attempts = 0;
+                            renderer_build_next = None;
                             need_setup = true;
                             setup_attempts = 0;
                             setup_gave_up = false;
@@ -1322,31 +1440,45 @@ mod android {
                 }
             }
 
-            // Second setup phase: compile the vello renderer (its pipelines
-            // dominate launch time; the placeholder frame above already gave
-            // the app visible content). Uses the same bounded retry budget
-            // and falls back to the next backend on sustained failure.
+            // Second setup phase: compile the vello renderer on a worker
+            // thread (its pipelines dominate launch time; the placeholder
+            // frame above already gave the app visible content, and the loop
+            // stays responsive to input meanwhile). Uses the same bounded
+            // retry budget with non-blocking backoff and falls back to the
+            // next backend on sustained failure.
             if !need_setup && !setup_gave_up {
                 if let Some(g) = gfx.as_mut() {
                     if g.renderer.is_none() {
-                        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            build_renderer(g, &app)
-                        }))
-                        .unwrap_or_else(|p| Err(format!("panic: {}", panic_msg(&p))));
-                        if let Err(err) = built {
-                            setup_attempts += 1;
-                            log::error!(
-                                "vello renderer creation failed (attempt {setup_attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
-                            );
-                            if setup_attempts >= MAX_SETUP_ATTEMPTS {
-                                probe_ix += 1;
-                                setup_attempts = 0;
-                                gfx = None;
-                                need_setup = true;
-                                continue;
+                        match poll_renderer_build(
+                            g,
+                            &app,
+                            &mut renderer_build,
+                            &mut renderer_build_attempts,
+                            &mut renderer_build_next,
+                        ) {
+                            Ok(Some(renderer)) => {
+                                g.renderer = Some(renderer);
+                                // The first content frame can paint now even
+                                // if every dirty flag was already consumed.
+                                force_repaint = true;
                             }
-                            std::thread::sleep(Duration::from_millis(setup_backoff_ms));
-                            setup_backoff_ms = (setup_backoff_ms * 2).min(512);
+                            Ok(None) => {}
+                            Err(fallback) => {
+                                if fallback {
+                                    probe_ix += 1;
+                                    renderer_build_attempts = 0;
+                                    gfx = None;
+                                    // A stale build result belongs to the dead GPU stack — drop it.
+                                    renderer_build = None;
+                                    renderer_build_attempts = 0;
+                                    renderer_build_next = None;
+                                    need_setup = true;
+                                    continue;
+                                }
+                                renderer_build_next =
+                                    Some(Instant::now() + Duration::from_millis(setup_backoff_ms));
+                                setup_backoff_ms = (setup_backoff_ms * 2).min(512);
+                            }
                         }
                     }
                 }
@@ -1430,6 +1562,10 @@ mod android {
             {
                 log::error!("velvet: GPU device lost — reinitializing");
                 gfx = None;
+                // A stale build result belongs to the dead GPU stack — drop it.
+                renderer_build = None;
+                renderer_build_attempts = 0;
+                renderer_build_next = None;
                 need_setup = true;
                 setup_attempts = 0;
                 continue;
@@ -1621,6 +1757,10 @@ mod android {
             }
             if backend_failed {
                 gfx = None;
+                // A stale build result belongs to the dead GPU stack — drop it.
+                renderer_build = None;
+                renderer_build_attempts = 0;
+                renderer_build_next = None;
                 need_setup = true;
                 probe_ix += 1;
                 setup_attempts = 0;
