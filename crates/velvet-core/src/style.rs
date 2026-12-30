@@ -1807,7 +1807,7 @@ fn parse_align(k: &str) -> AlignKeyword {
 }
 
 fn parse_transform_origin(k: &str) -> [LenPct; 2] {
-    let parts: Vec<&str> = k.split_ascii_whitespace().collect();
+    let parts: Vec<&str> = crate::decl::top_level_parts(k);
     let parse = |s: &str| -> LenPct {
         match s {
             "top" | "left" => LenPct::Pct(0.0),

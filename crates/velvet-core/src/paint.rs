@@ -160,20 +160,51 @@ fn paint_node(
             sticky_shift.1 = (frame.scrollport.1 - bottom - base_bottom).max(0.0);
         }
     }
-    // Element-local scroll offset for its own content (text) and children.
-    let own_scroll = (
-        frame.scroll.0 - sx + sticky_shift.0,
-        frame.scroll.1 - sy + sticky_shift.1,
-    );
-    // Fixed-position subtrees pin to the viewport (their scroll resets).
+    // Fixed-position subtrees pin to the viewport (no scroll applies to
+    // their box or content).
     let is_fixed = matches!(style.position, Position::Fixed);
-    let content_scroll = if is_fixed { (0.0, 0.0) } else { own_scroll };
+    // The element's OWN box (background, border, clip, transform pivot) sits
+    // at ancestor scroll + its sticky shift — NOT at its own scrollTop: an
+    // inner scroll container's box stays put while only its content moves
+    // (the whole box used to slide when you scrolled inside it). The root
+    // element is the document itself: its box spans the document and scrolls
+    // with it, like any other page content. A fixed box takes neither.
+    let self_scroll = if is_fixed {
+        (0.0f32, 0.0f32)
+    } else if is_root_el {
+        // The root box spans the document and scrolls WITH it.
+        (
+            frame.scroll.0 - sx + sticky_shift.0,
+            frame.scroll.1 - sy + sticky_shift.1,
+        )
+    } else {
+        (
+            frame.scroll.0 + sticky_shift.0,
+            frame.scroll.1 + sticky_shift.1,
+        )
+    };
+    // Element-local scroll offset for its own content (children, text, pseudo
+    // boxes): additionally subtract the element's own scrollTop/Left — but the
+    // root branch above already folded its scroll into self_scroll, so
+    // subtracting again moved the whole page by 2× scrollTop (the sticky
+    // header computed its shift against a frame scrolled twice as far).
+    let content_scroll = if is_fixed {
+        (0.0, 0.0)
+    } else if is_root_el {
+        self_scroll
+    } else {
+        (self_scroll.0 - sx, self_scroll.1 - sy)
+    };
 
-    // Local transform.
+    // Local transform. The pivot lives in the same space the box's visuals
+    // fill in (absolute layout px + self scroll): composing it from bare
+    // layout coordinates left the pivot behind when the page scrolled, so any
+    // rotated/scaled element drifted away from its box while scrolling (the
+    // checkbox ticks, brand dots and summary chevrons on the demo pages).
     let mut local = frame.transform;
     if !style.transform.0.is_empty() {
         let m = crate::anim::transform_matrix(&style.transform, geom.w, geom.h);
-        let origin = transform_origin_px(style, &geom);
+        let origin = transform_origin_px(style, &geom, self_scroll);
         local = local
             * Affine::translate((origin.0 as f64, origin.1 as f64))
             * m
@@ -198,8 +229,8 @@ fn paint_node(
                 // The shape is built in local box coords; offset via the transform.
                 let clip_t = local
                     * Affine::translate((
-                        (geom.x + own_scroll.0) as f64,
-                        (geom.y + own_scroll.1) as f64,
+                        (geom.x + self_scroll.0) as f64,
+                        (geom.y + self_scroll.1) as f64,
                     ));
                 scene.push_clip_layer(peniko::Fill::NonZero, clip_t, &shape);
                 true
@@ -211,7 +242,7 @@ fn paint_node(
     };
 
     // Own visuals (shadows, background, border) in border-box space.
-    paint_box_visuals(cx, scene, style, &geom, local, own_scroll);
+    paint_box_visuals(cx, scene, style, &geom, local, self_scroll);
 
     // ::before box visual (its text paints with the paragraphs below).
     paint_pseudo_box(cx, scene, node, Pseudo::Before, local, content_scroll);
@@ -220,10 +251,10 @@ fn paint_node(
     let clips_children = !matches!(style.overflow_x, Overflow::Visible)
         || !matches!(style.overflow_y, Overflow::Visible);
     let border = Rect::new(
-        (geom.x + own_scroll.0) as f64,
-        (geom.y + own_scroll.1) as f64,
-        (geom.x + own_scroll.0 + geom.w) as f64,
-        (geom.y + own_scroll.1 + geom.h) as f64,
+        (geom.x + self_scroll.0) as f64,
+        (geom.y + self_scroll.1) as f64,
+        (geom.x + self_scroll.0 + geom.w) as f64,
+        (geom.y + self_scroll.1 + geom.h) as f64,
     );
     let rounded = RoundedRect::from_rect(border, radius.max(0.0) as f64);
     if clips_children {
@@ -231,7 +262,7 @@ fn paint_node(
     }
 
     // Engine-drawn form controls (before children so labels still paint).
-    paint_form_control(cx, scene, node, style, &geom, local, own_scroll);
+    paint_form_control(cx, scene, node, style, &geom, local, self_scroll);
 
     // Images (replaced content).
     if cx.dom.node(node).tag() == "img" {
@@ -242,8 +273,8 @@ fn paint_node(
             .and_then(|e| e.attr("src"))
             .unwrap_or("");
         if let Some(img) = cx.images.get(src) {
-            let content_x = geom.x + style.padding[3].resolve(geom.w) + own_scroll.0;
-            let content_y = geom.y + style.padding[0].resolve(geom.w) + own_scroll.1;
+            let content_x = geom.x + style.padding[3].resolve(geom.w) + content_scroll.0;
+            let content_y = geom.y + style.padding[0].resolve(geom.w) + content_scroll.1;
             let content_w =
                 (geom.w - style.padding[3].resolve(geom.w) - style.padding[1].resolve(geom.w))
                     .max(0.0);
@@ -265,8 +296,14 @@ fn paint_node(
     // the innermost element painted over a point wins, exactly like a browser.
     // (Pushed after the children instead, the root would shadow everything
     // below it and taps would always land on the outermost element.)
+    // Hit rects are screen-space: map the border box through the accumulated
+    // transform (previously transformed elements hit-tested at their
+    // untransformed position).
     if !style.pointer_events_none {
-        hit.push(HitBox { node, rect: border });
+        hit.push(HitBox {
+            node,
+            rect: transform_rect_bbox(&local, border),
+        });
     }
 
     // Children in stacking order: negative z-index, then in-flow / auto,
@@ -274,14 +311,21 @@ fn paint_node(
     let children: Vec<NodeId> = cx.dom.element_children(node).collect();
     let (neg, rest, pos) = split_z(children.iter().copied(), cx);
     // This element is a scroll container (or the root): its children resolve
-    // sticky positions against its content box (screen-space).
-    let scrollport = if is_root_el
-        || matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto)
+    // sticky positions against its scrollport — the VISIBLE region, in screen
+    // space. Adding the content scroll here moved the scrollport with the
+    // content, so sticky headers pinned one scroll above the viewport and
+    // disappeared the moment the user scrolled (the storefront page header
+    // and the dashboard topbar both scrolled away instead of pinning).
+    let scrollport = if is_root_el {
+        // The page scroller's scrollport is the viewport itself (the root
+        // box spans the whole document).
+        (0.0f32, cx.viewport.1)
+    } else if matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto)
         || matches!(style.overflow_x, Overflow::Scroll | Overflow::Auto)
     {
         (
-            (geom.y + style.padding[0].resolve(geom.w) + content_scroll.1) as f64 as f32,
-            (geom.y + geom.h - style.padding[2].resolve(geom.w) + content_scroll.1) as f64 as f32,
+            geom.y + style.padding[0].resolve(geom.w),
+            geom.y + geom.h - style.padding[2].resolve(geom.w),
         )
     } else {
         frame.scrollport
@@ -345,7 +389,11 @@ fn paint_pseudo_box(
     let mut local = parent_transform;
     if !pstyle.transform.0.is_empty() {
         let m = crate::anim::transform_matrix(&pstyle.transform, geom.w, geom.h);
-        let origin = transform_origin_px(pstyle, geom);
+        // Pivot in the pseudo box's fill space (layout px + the content
+        // scroll the box paints at): without the scroll, rotated pseudo
+        // decorations (checkbox ticks, summary chevrons) drifted off their
+        // box as the page scrolled.
+        let origin = transform_origin_px(pstyle, geom, scroll);
         local = local
             * Affine::translate((origin.0 as f64, origin.1 as f64))
             * m
@@ -381,7 +429,12 @@ fn is_zero_inset(t: &LenPct, r: &LenPct, b: &LenPct, l: &LenPct) -> bool {
         .all(|v| matches!(v, LenPct::Px(0.0) | LenPct::Pct(0.0)))
 }
 
-/// Split children into (negative z, in-flow/auto, positive z) paint passes.
+/// Split children into (negative z, in-flow/auto, positioned ≥ 0) paint
+/// passes. Positioned elements (sticky/fixed/absolute/relative, any z ≥ 0)
+/// paint in the positioned layer AFTER all in-flow content — per CSS
+/// painting order, a later static sibling must not cover an earlier sticky
+/// header (the storefront header's translucent bar was painted over by the
+/// product cards because positioned z=0 joined the in-flow pass).
 fn split_z(
     children: impl Iterator<Item = NodeId>,
     cx: &PaintCx,
@@ -390,20 +443,15 @@ fn split_z(
     let mut rest = Vec::new();
     let mut pos = Vec::new();
     for c in children {
-        let z = cx.styles.get(&c).map(|s| s.z_index).unwrap_or(0);
-        let positioned = cx
+        let (z, positioned) = cx
             .styles
             .get(&c)
-            .map(|s| s.position != Position::Static)
-            .unwrap_or(false);
+            .map(|s| (s.z_index, s.position != Position::Static))
+            .unwrap_or((0, false));
         if z < 0 {
             neg.push(c);
-        } else if z > 0 || (z != 0 && positioned) || positioned && z != 0 {
+        } else if positioned {
             pos.push(c);
-        } else if positioned && z == 0 {
-            // Positioned with z-index auto paints with the in-flow group
-            // (approximation of the spec's z=auto stacking level).
-            rest.push(c);
         } else {
             rest.push(c);
         }
@@ -523,8 +571,26 @@ pub fn draw_paragraph(
             }
         };
 
+    // Text shadows: a blur>0 shadow is approximated by a golden-angle spiral
+    // of offset copies with split alpha (a single hard copy read as "ghost
+    // text" under blurred headlines). blur=0 stays a single crisp copy.
     for sh in &owner_style.text_shadows {
-        draw_runs(scene, Some(sh.color), sh.x as f64, sh.y as f64);
+        if sh.blur <= 0.5 {
+            draw_runs(scene, Some(sh.color), sh.x as f64, sh.y as f64);
+        } else {
+            const SAMPLES: usize = 12;
+            let r_max = sh.blur * 0.5;
+            let golden = 2.399_963_2f64;
+            for i in 0..SAMPLES {
+                let t = ((i as f64 + 0.5) / SAMPLES as f64).sqrt();
+                let ang = (i as f64) * golden;
+                let off = (r_max * t as f32) as f64;
+                let dx = sh.x as f64 + ang.cos() * off;
+                let dy = sh.y as f64 + ang.sin() * off;
+                let c = sh.color.multiply_alpha(1.0 / SAMPLES as f32);
+                draw_runs(scene, Some(c), dx, dy);
+            }
+        }
     }
     draw_runs(scene, None, 0.0, 0.0);
     draw_overline(scene, para, base, owner_style);
@@ -609,23 +675,63 @@ fn paint_box_visuals(
     let rounded = RoundedRect::from_rect(rect, radius.max(0.0) as f64);
 
     // Outer box-shadows: Vello's native gaussian blurred rounded rect.
-    for sh in &style.shadows {
-        if sh.inset {
-            continue; // inset shadows painted below
+    // CSS paints an OUTER shadow only outside the element's own border box —
+    // the blurred rect otherwise also sits beneath a translucent (glass)
+    // background and shows through it, turning glass panels black.
+    let outer_shadows: Vec<&crate::values::Shadow> =
+        style.shadows.iter().filter(|s| !s.inset).collect();
+    if !outer_shadows.is_empty() {
+        // Layer bounds: every shadow rect expanded generously by its blur.
+        let mut bounds = rect;
+        for sh in &outer_shadows {
+            let grow = (sh.blur.max(1.0) * 3.0 + sh.spread.abs()) as f64;
+            let r = Rect::new(
+                rect.x0 + (sh.x - sh.spread) as f64 - grow,
+                rect.y0 + (sh.y - sh.spread) as f64 - grow,
+                rect.x1 + (sh.x + sh.spread) as f64 + grow,
+                rect.y1 + (sh.y + sh.spread) as f64 + grow,
+            );
+            bounds = bounds.union(r);
         }
-        let spread_rect = Rect::new(
-            rect.x0 + (sh.x - sh.spread) as f64,
-            rect.y0 + (sh.y - sh.spread) as f64,
-            rect.x1 + (sh.x + sh.spread) as f64,
-            rect.y1 + (sh.y + sh.spread) as f64,
-        );
-        scene.draw_blurred_rounded_rect(
+        scene.push_layer(
+            peniko::Fill::NonZero,
+            peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
+            1.0,
             transform,
-            spread_rect,
-            sh.color,
-            radius.max(0.0) as f64,
-            (sh.blur / 2.0).max(0.0) as f64,
+            &bounds,
         );
+        for sh in &outer_shadows {
+            let spread_rect = Rect::new(
+                rect.x0 + (sh.x - sh.spread) as f64,
+                rect.y0 + (sh.y - sh.spread) as f64,
+                rect.x1 + (sh.x + sh.spread) as f64,
+                rect.y1 + (sh.y + sh.spread) as f64,
+            );
+            scene.draw_blurred_rounded_rect(
+                transform,
+                spread_rect,
+                sh.color,
+                radius.max(0.0) as f64,
+                (sh.blur / 2.0).max(0.0) as f64,
+            );
+        }
+        // Punch the element's own border box out of the shadow layer.
+        scene.push_layer(
+            peniko::Fill::NonZero,
+            peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::DestOut),
+            1.0,
+            transform,
+            &rounded.bounding_box(),
+        );
+        scene.fill(
+            peniko::Fill::NonZero,
+            transform,
+            peniko::Color::BLACK,
+            None,
+            &rounded,
+        );
+        scene.pop_layer();
+        scene.pop_layer();
     }
 
     // `filter: drop-shadow(...)` approximation: a blurred rect behind the box
@@ -637,12 +743,33 @@ fn paint_box_visuals(
     }
 
     // Inset shadows: clip to the box, paint an expanded blurred shadow, then
-    // punch out the inner area with a DestOut layer.
+    // punch out the inner area with a DestOut layer. Everything runs inside an
+    // isolated SrcOver group — DestOut directly in the scene erased the PAGE
+    // beneath the box (glass cards rendered near-black: the punched hole showed
+    // the render target's base color through the translucent background).
     let inset_shadows: Vec<&crate::values::Shadow> =
         style.shadows.iter().filter(|s| s.inset).collect();
     if !inset_shadows.is_empty() {
         scene.push_clip_layer(peniko::Fill::NonZero, transform, &rounded);
-        for sh in inset_shadows {
+        let mut group_bounds = rounded.bounding_box();
+        for sh in &inset_shadows {
+            let blur = sh.blur.max(1.0);
+            let grow = (blur + sh.spread.abs() + sh.x.abs() + sh.y.abs()) as f64;
+            group_bounds = group_bounds.union(Rect::new(
+                rect.x0 - grow,
+                rect.y0 - grow,
+                rect.x1 + grow,
+                rect.y1 + grow,
+            ));
+        }
+        scene.push_layer(
+            peniko::Fill::NonZero,
+            peniko::BlendMode::new(peniko::Mix::Normal, peniko::Compose::SrcOver),
+            1.0,
+            transform,
+            &group_bounds,
+        );
+        for sh in &inset_shadows {
             let blur = sh.blur.max(1.0);
             let outer = Rect::new(
                 rect.x0 + sh.x as f64 - blur as f64 - sh.spread as f64,
@@ -682,6 +809,7 @@ fn paint_box_visuals(
             );
             scene.pop_layer();
         }
+        scene.pop_layer();
         scene.pop_layer();
     }
 
@@ -980,15 +1108,42 @@ fn radius_px(style: &ComputedStyle, geom: &BoxGeometry) -> f32 {
 }
 
 /// Transform origin in the SAME space paint fills geometry in — absolute
-/// layout px (element origin + the resolved offset). The offset alone pivoted
-/// every scale/rotate around the document origin: a hovered 22px checkbox at
-/// y=277 scaled toward (0,0) and jumped ~21px down-left (the "checkbox placed
-/// wrong" bug), and any rotated decoration wandered across the page.
-fn transform_origin_px(style: &ComputedStyle, geom: &BoxGeometry) -> (f32, f32) {
+/// layout px plus the box's scroll offset (element origin + the resolved
+/// offset). The offset alone pivoted every scale/rotate around the document
+/// origin: a hovered 22px checkbox at y=277 scaled toward (0,0) and jumped
+/// ~21px down-left (the "checkbox placed wrong" bug), and any rotated
+/// decoration wandered across the page.
+fn transform_origin_px(
+    style: &ComputedStyle,
+    geom: &BoxGeometry,
+    scroll: (f32, f32),
+) -> (f32, f32) {
     (
-        geom.x + style.transform_origin[0].resolve(geom.w),
-        geom.y + style.transform_origin[1].resolve(geom.h),
+        geom.x + scroll.0 + style.transform_origin[0].resolve(geom.w),
+        geom.y + scroll.1 + style.transform_origin[1].resolve(geom.h),
     )
+}
+
+/// Bounding box of a rect mapped through an affine (hit rects are
+/// screen-space axis-aligned boxes).
+fn transform_rect_bbox(a: &Affine, r: Rect) -> Rect {
+    let pts = [
+        *a * kurbo::Point::new(r.x0, r.y0),
+        *a * kurbo::Point::new(r.x1, r.y0),
+        *a * kurbo::Point::new(r.x0, r.y1),
+        *a * kurbo::Point::new(r.x1, r.y1),
+    ];
+    let mut min_x = f64::MAX;
+    let mut min_y = f64::MAX;
+    let mut max_x = f64::MIN;
+    let mut max_y = f64::MIN;
+    for p in pts {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    Rect::new(min_x, min_y, max_x, max_y)
 }
 
 // ---------------------------------------------------------------------------

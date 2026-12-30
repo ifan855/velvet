@@ -117,13 +117,30 @@ fn main() {
         doc.pointer_up(x, y);
         doc.tick(0.15);
     }
-    if scroll_y != 0.0 {
-        doc.scroll_root(0.0, scroll_y);
-    }
+    // One wheel-style scroll at the viewport center: `scroll` walks up from
+    // the hit to the innermost scrollable (the page root is the fallback).
+    // Calling scroll_root first as well applied the offset TWICE (a
+    // --scroll-y 200 rendered the page at 400).
     if scroll_x != 0.0 || scroll_y != 0.0 {
-        doc.scroll(w / 2.0, h / 2.0, scroll_x, scroll_y);
+        let moved = doc.scroll(w / 2.0, h / 2.0, scroll_x, scroll_y);
+        if std::env::var("VELVET_DEBUG_SCROLL").is_ok() {
+            eprintln!("debug: scroll at ({}, {}) moved={moved}", w / 2.0, h / 2.0);
+        }
+    }
+    if std::env::var("VELVET_DEBUG_SCROLL").is_ok() {
+        eprintln!(
+            "debug: root scrollable {}x{}",
+            doc.render_debug_layout().root_content_width,
+            doc.render_debug_layout().root_content_height
+        );
     }
 
+    if std::env::var("VELVET_DEBUG_SCROLL").is_ok() {
+        eprintln!(
+            "debug: root scroll offset = {:?}",
+            doc.scroll_offset_of(doc.root_node())
+        );
+    }
     doc.tick(settle);
     let mut scene = vello::Scene::new();
     doc.render(&mut scene);

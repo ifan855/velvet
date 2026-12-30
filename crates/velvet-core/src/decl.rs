@@ -323,6 +323,60 @@ fn walk(
 // Token-level helpers
 // ---------------------------------------------------------------------------
 
+/// Split a raw declaration value on TOP-LEVEL whitespace only — whitespace
+/// inside function/paren bodies and quoted strings does not split. The naive
+/// `split_ascii_whitespace` cut `clamp(22px, 3.6vw, 54px)` into four garbage
+/// tokens, which dropped whole shorthand declarations (`padding: 26px var(--pad)
+/// 54px` with a clamped custom property lost its padding entirely, un-padded
+/// every demo page) and broke background/shadow/flex component lists built
+/// from math functions.
+pub(crate) fn top_level_parts(raw: &str) -> Vec<&str> {
+    let b = raw.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut quote = 0u8;
+    let mut start: Option<usize> = None;
+    for (i, &c) in b.iter().enumerate() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => {
+                quote = c;
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            b'(' => {
+                depth += 1;
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            b')' => {
+                depth = (depth - 1).max(0);
+            }
+            _ if depth == 0 && c.is_ascii_whitespace() => {
+                if let Some(s) = start.take() {
+                    parts.push(&raw[s..i]);
+                }
+            }
+            _ => {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+        }
+    }
+    if let Some(s) = start {
+        parts.push(&raw[s..]);
+    }
+    parts
+}
+
 fn next_tokens(input: &mut Parser) -> String {
     input.skip_whitespace();
     let start = input.position();
@@ -575,22 +629,48 @@ fn parse_gradient(input: &mut Parser, env: &ValueEnv) -> Option<GradientDesc> {
             }
             let color = parse_color_tok(inner, env);
             if let Some(c) = color {
-                inner.skip_whitespace();
-                let mut offset: f32 = -1.0;
-                let p3 = inner.state();
-                if let Ok(tok) = inner.next_including_whitespace_and_comments() {
-                    match tok {
-                        cssparser::Token::Percentage { unit_value, .. } => {
-                            offset = *unit_value as f32 / 100.0;
-                        }
-                        _ => {
-                            inner.reset(&p3);
+                // Stop position: a percentage OR an angle (deg/grad/rad/turn —
+                // conic gradients position stops in degrees). CSS double-
+                // position stops (`teal 0deg 128deg`) push the same color
+                // twice; parsing only percentages left every conic stop
+                // unpositioned (the dashboard donut rendered solid teal).
+                let read_offset = |inner: &mut Parser| -> Option<f32> {
+                    let p3 = inner.state();
+                    inner.skip_whitespace();
+                    if let Ok(tok) = inner.next_including_whitespace_and_comments() {
+                        match tok {
+                            cssparser::Token::Percentage { unit_value, .. } => {
+                                return Some(*unit_value as f32 / 100.0);
+                            }
+                            cssparser::Token::Dimension { unit, value, .. } => {
+                                let v = *value as f32;
+                                let frac = match unit.to_ascii_lowercase().as_str() {
+                                    "deg" => v / 360.0,
+                                    "grad" => v / 400.0,
+                                    "turn" => v,
+                                    "rad" => v / (2.0 * std::f32::consts::PI),
+                                    _ => {
+                                        inner.reset(&p3);
+                                        return None;
+                                    }
+                                };
+                                return Some(frac);
+                            }
+                            _ => {}
                         }
                     }
-                } else {
                     inner.reset(&p3);
+                    None
+                };
+                match (read_offset(inner), read_offset(inner)) {
+                    (Some(a), Some(b)) => {
+                        stops.push((a, c));
+                        stops.push((b, c));
+                    }
+                    (Some(a), None) => stops.push((a, c)),
+                    // A position without a color is garbage: treat as unpositioned.
+                    (None, Some(_)) | (None, None) => stops.push((-1.0, c)),
                 }
-                stops.push((offset, c));
             } else {
                 while inner.next_including_whitespace_and_comments().is_ok() {}
             }
@@ -858,7 +938,7 @@ fn parse_declaration_inner(
         Margin | Padding | Inset => parse_sides(raw, env).map(ParsedValue::Sides),
         Gap | RowGap | ColumnGap => {
             // gap: 10px | 10px 20px (row column)
-            let mut parts = raw.split_ascii_whitespace();
+            let mut parts = top_level_parts(raw).into_iter();
             let first = parts.next()?;
             let second = parts.next().unwrap_or(first);
             let a = parse_lenpct_str(first, env).unwrap_or(LenPct::Px(0.0));
@@ -1146,7 +1226,7 @@ fn try_keyword_prop(prop: &PropertyId, raw: &str) -> Option<String> {
 }
 
 fn parse_sides(raw: &str, env: &ValueEnv) -> Option<[Length; 4]> {
-    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let parts: Vec<&str> = top_level_parts(raw);
     let to_len = |s: &str| -> Option<Length> { parse_length_auto(s, env) };
     let vals: Vec<Length> = match parts.len() {
         1 => vec![
@@ -1180,12 +1260,14 @@ fn parse_sides(raw: &str, env: &ValueEnv) -> Option<[Length; 4]> {
 }
 
 fn parse_radius(raw: &str, env: &ValueEnv) -> Option<[LenPct; 4]> {
-    let (h, _v) = match raw.split_once('/') {
-        Some((a, b)) => (a, Some(b)),
+    // Top-level slash: the vertical-radii separator, not a slash inside a
+    // function (`clamp(...)` corner sizes).
+    let (h, _v) = match find_top_level_slash(raw) {
+        Some(i) => (&raw[..i], Some(&raw[i + 1..])),
         None => (raw, None),
     };
     let _ = _v;
-    let parts: Vec<&str> = h.split_ascii_whitespace().collect();
+    let parts: Vec<&str> = top_level_parts(h);
     let p = |s: &str| parse_lenpct_str(s, env).unwrap_or(LenPct::Px(0.0));
     Some(match parts.len() {
         1 => [p(parts[0]); 4],
@@ -1243,6 +1325,32 @@ pub fn extract_url(v: &str) -> Option<String> {
     Some(u.to_string())
 }
 
+/// Index of the first `/` at TOP LEVEL (outside parens/quotes) — the
+/// position/size separator of a background layer. Naive `find('/')` also hit
+/// the slash inside `oklch(1 0 0 / 72%)`, splitting the color in half and
+/// silently dropping the background of every glass panel.
+fn find_top_level_slash(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut quote = 0u8;
+    for (i, &c) in b.iter().enumerate() {
+        if quote != 0 {
+            if c == quote {
+                quote = 0;
+            }
+            continue;
+        }
+        match c {
+            b'\'' | b'"' => quote = c,
+            b'(' => depth += 1,
+            b')' => depth = (depth - 1).max(0),
+            b'/' if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn parse_background_shorthand(raw: &str, env: &ValueEnv) -> Option<ParsedValue> {
     let mut color = None;
     let mut layers: Vec<BackgroundLayer> = Vec::new();
@@ -1251,8 +1359,9 @@ fn parse_background_shorthand(raw: &str, env: &ValueEnv) -> Option<ParsedValue> 
         let mut position = [LenPct::Pct(0.0), LenPct::Pct(0.0)];
         let mut repeat = BgRepeat::Repeat;
         let mut have_pos = false;
-        // `pos / size` split (the slash belongs to the position/size group).
-        let (before, after) = match part.find('/') {
+        // `pos / size` split (the slash belongs to the position/size group,
+        // and must be top-level — see find_top_level_slash).
+        let (before, after) = match find_top_level_slash(&part) {
             Some(i) => (&part[..i], Some(&part[i + 1..])),
             None => (part.as_str(), None),
         };
@@ -1261,7 +1370,7 @@ fn parse_background_shorthand(raw: &str, env: &ValueEnv) -> Option<ParsedValue> 
                 size = s;
             }
         }
-        let mut words: Vec<&str> = before.split_ascii_whitespace().collect();
+        let mut words: Vec<&str> = top_level_parts(before);
         // Pull out repeat keywords first.
         words.retain(|w| match w.to_ascii_lowercase().as_str() {
             "repeat" => {
@@ -1384,7 +1493,7 @@ fn parse_bg_size(s: &str, env: &ValueEnv) -> Option<BgSize> {
     if t == "contain" {
         return Some(BgSize::Contain);
     }
-    let parts: Vec<&str> = t.split_ascii_whitespace().collect();
+    let parts: Vec<&str> = top_level_parts(&t);
     let dim = |w: &str| -> Option<BgDim> {
         if w == "auto" {
             Some(BgDim::Auto)
@@ -1428,7 +1537,7 @@ fn parse_bg_position(s: &str, env: &ValueEnv) -> Option<[LenPct; 2]> {
             _ => return None,
         })
     };
-    let mut parts = t.split_ascii_whitespace();
+    let mut parts = top_level_parts(&t).into_iter();
     let x = parts.next()?;
     let y = parts.next().unwrap_or("center");
     // Keyword forms may be swapped ("top center"); normalize by known sets.
@@ -1554,7 +1663,7 @@ fn border_width_token(w: &str, env: &ValueEnv) -> Option<f32> {
 
 fn parse_border_widths(raw: &str, env: &ValueEnv) -> Option<[f32; 4]> {
     let one = |w: &str| -> f32 { border_width_token(&w.to_ascii_lowercase(), env).unwrap_or(3.0) };
-    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let parts: Vec<&str> = top_level_parts(raw);
     Some(match parts.len() {
         1 => [one(parts[0]); 4],
         2 => [one(parts[0]), one(parts[1]), one(parts[0]), one(parts[1])],
@@ -1577,7 +1686,7 @@ fn parse_border_styles(raw: &str) -> Option<[BorderStyleKind; 4]> {
         "outset" => BorderStyleKind::Outset,
         _ => BorderStyleKind::Solid,
     };
-    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let parts: Vec<&str> = top_level_parts(raw);
     Some(match parts.len() {
         1 => [one(parts[0]); 4],
         2 => [one(parts[0]), one(parts[1]), one(parts[0]), one(parts[1])],
@@ -1596,7 +1705,7 @@ fn parse_text_decor(raw: &str, env: &ValueEnv) -> Option<TextDecorSpec> {
         thickness: None,
     };
     let mut none = false;
-    for w in raw.split_ascii_whitespace() {
+    for w in top_level_parts(raw) {
         let lw = w.to_ascii_lowercase();
         match lw.as_str() {
             "underline" => spec.underline = true,
@@ -1648,7 +1757,7 @@ fn parse_vertical_align(raw: &str, env: &ValueEnv) -> Option<VAlign> {
 fn parse_shadow_list(raw: &str, env: &ValueEnv) -> Option<Vec<Shadow>> {
     let mut shadows = Vec::new();
     for part in split_commas(raw) {
-        let words: Vec<&str> = part.split_ascii_whitespace().collect();
+        let words: Vec<&str> = top_level_parts(&part);
         let mut inset = false;
         let mut color: Option<Color> = None;
         let mut lengths: Vec<f32> = Vec::new();
@@ -1714,7 +1823,7 @@ fn parse_transform_prop(prop: &PropertyId, raw: &str, env: &ValueEnv) -> Option<
     }
     if *prop == Translate {
         // translate: x y?
-        let parts: Vec<&str> = t.split_ascii_whitespace().collect();
+        let parts: Vec<&str> = top_level_parts(t);
         let x = parse_lenpct_str(parts.first()?, env)?;
         let y = parts
             .get(1)
@@ -1727,7 +1836,7 @@ fn parse_transform_prop(prop: &PropertyId, raw: &str, env: &ValueEnv) -> Option<
         return Some(TransformList(vec![TransformFn::Rotate(a)]));
     }
     if *prop == Scale {
-        let parts: Vec<&str> = t.split_ascii_whitespace().collect();
+        let parts: Vec<&str> = top_level_parts(t);
         let x = parse_number(parts.first()?).unwrap_or(1.0);
         let y = parts.get(1).and_then(|s| parse_number(s)).unwrap_or(x);
         return Some(TransformList(vec![TransformFn::Scale { x, y }]));
@@ -1993,7 +2102,7 @@ fn parse_font_families(raw: &str) -> Vec<String> {
 }
 
 fn parse_flex_shorthand(raw: &str, env: &ValueEnv) -> Option<ParsedValue> {
-    let words: Vec<&str> = raw.split_ascii_whitespace().collect();
+    let words: Vec<&str> = top_level_parts(raw);
     let mut grow = 0.0;
     let mut shrink = 1.0;
     let mut basis = Length::Auto;
@@ -2112,7 +2221,7 @@ fn parse_transition_shorthand(raw: &str) -> Option<ParsedValue> {
             delay: 0.0,
         };
         let mut have_dur = false;
-        for w in part.split_ascii_whitespace() {
+        for w in top_level_parts(&part) {
             if w.contains('s')
                 && parse_time(w) > 0.0
                 && parse_number(&w.trim_end_matches(['s', 'm'])).is_some()
@@ -2146,7 +2255,7 @@ fn parse_animation_prop(prop: &PropertyId, raw: &str) -> Option<ParsedValue> {
         let mut spec = AnimationSpec::default();
         let mut have_dur = false;
         let mut have_name = false;
-        for w in part.split_ascii_whitespace() {
+        for w in top_level_parts(&part) {
             if w.contains('s') && parse_number(&w.trim_end_matches(['s', 'm'])).is_some() {
                 if have_dur {
                     spec.delay = parse_time(w);

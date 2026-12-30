@@ -370,11 +370,37 @@ pub fn layout_document(cx: &mut LayoutInputCx) -> LayoutResult {
                 content,
             }) = tree.get_node_context(*ctn).cloned()
             {
+                let mut gx = cx_;
+                let mut gy = cy_;
+                if content.trim().is_empty() {
+                    if let Some(pstyle) = cx.pseudo_styles.get(&(owner, pseudo)) {
+                        if matches!(
+                            pstyle.display,
+                            crate::style::Display::Inline | crate::style::Display::InlineBlock
+                        ) {
+                            // Inline pseudo box: sit on the owner's LAST text
+                            // line, bottom edge on the baseline (taffy took it
+                            // out of flow — see the ChildSpec::Pseudo arm).
+                            if let Some(para) = paragraphs
+                                .iter()
+                                .rev()
+                                .find(|p| p.owner == owner && p.pseudo.is_none())
+                            {
+                                if let Some(line) = para.layout.lines().last() {
+                                    let m = line.metrics();
+                                    let ml = pstyle.margin[3].resolve(cl.size.width);
+                                    gx = para.pos.0 + m.offset + m.advance + ml.unwrap_or(0.0);
+                                    gy = para.pos.1 + m.baseline - cl.size.height;
+                                }
+                            }
+                        }
+                    }
+                }
                 pseudo_geometry.insert(
                     (owner, pseudo),
                     BoxGeometry {
-                        x: cx_,
-                        y: cy_,
+                        x: gx,
+                        y: gy,
                         w: cl.size.width,
                         h: cl.size.height,
                     },
@@ -682,7 +708,15 @@ fn build_subtree(
                     }
                     continue;
                 }
-                if cs.display == VDisplay::Inline && !blockify {
+                // Inline runs only absorb inline content of flowing boxes:
+                // absolutely-positioned elements are blockified per CSS
+                // (display:inline computes to block when out of flow) — an
+                // empty inline span with position:absolute (the dashboard
+                // donut's center hole) otherwise vanished from the tree.
+                if cs.display == VDisplay::Inline
+                    && !blockify
+                    && !matches!(cs.position, VPosition::Absolute | VPosition::Fixed)
+                {
                     inline_run.push(child);
                     continue;
                 }
@@ -859,6 +893,13 @@ fn build_subtree(
                     child_clamp,
                 );
                 st.display = taffy::Display::Block;
+                // The leaf is the container's inline CONTENT and must stay in
+                // flow inside it: inheriting the owner's `position: absolute`
+                // turned the text into an out-of-flow item measured against
+                // the containing block and pinned at the static position (the
+                // donut's centered "72%" label rendered at the box's top-left
+                // corner).
+                st.position = taffy::Position::Static;
                 // The leaf IS the container's inline content, not a box of its
                 // own: box spacing (margin/padding/border) belongs to the
                 // owning container, which taffy already applies when it places
@@ -868,6 +909,35 @@ fn build_subtree(
                 st.margin = Rect::zero();
                 st.padding = Rect::zero();
                 st.border = Rect::zero();
+                // The owner's explicit width/height describe the CONTAINER's
+                // box, not the text run: inheriting them made the leaf fill
+                // the whole content box, so flex alignment (justify-content /
+                // align-items center) had nothing to move — every flex/grid
+                // label rendered pinned to its box's top-left corner (the
+                // storefront filter tabs) and explicit-height labels sat
+                // off-center. The text leaf is content-sized; the container
+                // keeps its own size styles.
+                st.size = Size {
+                    width: Dimension::auto(),
+                    height: Dimension::auto(),
+                };
+                st.min_size = Size {
+                    width: LengthPercentageAuto::auto(),
+                    height: LengthPercentageAuto::auto(),
+                };
+                st.max_size = Size {
+                    width: LengthPercentageAuto::auto(),
+                    height: LengthPercentageAuto::auto(),
+                };
+                st.aspect_ratio = None;
+                // Same for flex item properties: the owner's `flex: 1` grew
+                // the text leaf to the full main axis, leaving
+                // justify-content nothing to center (the storefront filter
+                // tab labels stuck to their left edge).
+                st.flex_grow = 0.0;
+                st.flex_shrink = 1.0;
+                st.flex_basis = Dimension::auto();
+                st.align_self = None;
                 let tn = tree
                     .new_leaf_with_context(
                         st,
@@ -887,8 +957,24 @@ fn build_subtree(
                 style: pstyle,
                 text,
             } => {
-                let st =
+                let mut st =
                     apply_cross_clamp(to_taffy_style(pstyle, basis, false), pstyle, child_clamp);
+                // An INLINE pseudo box (chevron, badge mark) must flow on the
+                // same line as the owner's text, not open a line box of its
+                // own (taffy has no inline flow — as a block child it sat on
+                // its own line under the text). Take it out of flow; the
+                // geometry walk places it after the owner's last text line.
+                if text.is_none()
+                    && matches!(
+                        pstyle.display,
+                        crate::style::Display::Inline | crate::style::Display::InlineBlock
+                    )
+                    && specs
+                        .iter()
+                        .any(|s| matches!(s, ChildSpec::Paragraph { .. }))
+                {
+                    st.position = taffy::Position::Absolute;
+                }
                 let tn = tree
                     .new_leaf_with_context(
                         st,
@@ -1413,6 +1499,20 @@ pub fn to_taffy_style(s: &ComputedStyle, _basis: (f32, f32), is_root: bool) -> S
             end: grid_placement_of(&s.grid_row.end),
         };
     }
+    // Grid PLACEMENT belongs to grid items (children of a grid container),
+    // not to the grid itself — it must be set on every element's taffy style
+    // regardless of its own display (taffy ignores it outside grids).
+    // Previously it was only applied inside the `display: grid` branch, so
+    // `grid-column: 1 / -1` never reached taffy: the forms demo's spanning
+    // header collapsed to one column and the left panel landed in column 2.
+    st.grid_column = Line {
+        start: grid_placement_of(&s.grid_col.start),
+        end: grid_placement_of(&s.grid_col.end),
+    };
+    st.grid_row = Line {
+        start: grid_placement_of(&s.grid_row.start),
+        end: grid_placement_of(&s.grid_row.end),
+    };
     if is_root {
         st.overflow = Point {
             x: Overflow::Scroll,

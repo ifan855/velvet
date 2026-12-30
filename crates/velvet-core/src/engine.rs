@@ -508,19 +508,29 @@ impl Document {
 
     /// Advance the animation clock. Returns true if the frame needs repaint.
     pub fn tick(&mut self, now: f64) -> bool {
+        let prev_now = self.now;
         self.now = now;
         if self.dirty_style {
             self.restyle();
         }
         let animating = self.timeline.tick(now);
-        if animating {
-            // Compositor split: transform/translate/rotate/scale/opacity
-            // animations are applied at paint time (effective_styles) and do
-            // NOT require relayout; everything else animates on the main
-            // thread with per-frame layout.
-            if !self.timeline.compositor_only() {
-                self.dirty_layout = true;
-            }
+        // Compositor split: transform/translate/rotate/scale/opacity
+        // animations are applied at paint time (effective_styles) and do
+        // NOT require relayout; everything else animates on the main thread
+        // with per-frame layout.
+        if animating && !self.timeline.compositor_only() {
+            self.dirty_layout = true;
+        }
+        // A layout-affecting animation that FINISHED within this tick's
+        // interval must trigger one final relayout — otherwise the layout
+        // keeps the animation's first-frame geometry when the embedder's
+        // frames are sparse (the demo progress bar froze at its 4% from-frame
+        // on the render harness; a browser pumps frames through the end).
+        if self
+            .timeline
+            .finished_layout_anim_between(prev_now.min(now), now)
+        {
+            self.dirty_layout = true;
         }
         let paint_dirty = std::mem::take(&mut self.dirty_paint);
         self.dirty_layout || animating || paint_dirty
@@ -1383,12 +1393,20 @@ impl Document {
                 .copied()
                 .unwrap_or((0.0, 0.0))
         };
-        let (box_w, box_h) = self
-            .layout
-            .as_ref()
-            .and_then(|l| l.geometry.get(&node))
-            .map(|g| (g.w, g.h))
-            .unwrap_or((0.0, 0.0));
+        // The scrollport the content moves within: an inner scroller's border
+        // box, but for the page root it is the VIEWPORT — the root element's
+        // laid-out box spans the whole document, so clamping against it
+        // allowed only (scrollable overflow − document height) of scroll
+        // (~172px on a 1432px phone page: the page refused to scroll).
+        let (box_w, box_h) = if is_root {
+            (self.viewport.0, self.viewport.1)
+        } else {
+            self.layout
+                .as_ref()
+                .and_then(|l| l.geometry.get(&node))
+                .map(|g| (g.w, g.h))
+                .unwrap_or((0.0, 0.0))
+        };
         let max_y = (content_h - box_h).max(0.0);
         let max_x = (content_w - box_w).max(0.0);
         let cur = self.scroll_offsets.entry(node).or_insert((0.0, 0.0));
@@ -1401,6 +1419,22 @@ impl Document {
             self.dirty_paint = true;
         }
         moved
+    }
+
+    /// Dev helper: current scroll offset of a node (the root, typically).
+    pub fn scroll_offset_of(&self, node: NodeId) -> (f32, f32) {
+        self.scroll_offsets
+            .get(&node)
+            .copied()
+            .unwrap_or((0.0, 0.0))
+    }
+
+    /// The root element's node id (debug helpers).
+    pub fn root_node(&self) -> NodeId {
+        self.dom
+            .element_children(self.dom.document)
+            .next()
+            .unwrap_or(self.dom.document)
     }
 
     /// Keyboard text input into the focused input/textarea.

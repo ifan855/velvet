@@ -542,6 +542,49 @@ impl AnimationTimeline {
         !self.transitions.is_empty() || self.anims.iter().any(|(_, a)| Self::anim_in_flight(a, now))
     }
 
+    /// Whether a layout-affecting (non-compositor) animation or transition
+    /// FINISHED within `(prev_now, now]`: its end instant lies in the interval
+    /// that this tick just jumped over. When an embedder's frames are sparse
+    /// (blocking event loops, tests), a finished width/height animation would
+    /// otherwise never trigger its final relayout — `tick` reports "not
+    /// animating" and the layout keeps the animation's first-frame geometry
+    /// forever (the demo progress bar froze at its 4% from-frame).
+    pub fn finished_layout_anim_between(&self, prev_now: f64, now: f64) -> bool {
+        fn is_compositor(prop: &PropertyId) -> bool {
+            matches!(
+                prop,
+                PropertyId::Transform
+                    | PropertyId::Translate
+                    | PropertyId::Rotate
+                    | PropertyId::Scale
+                    | PropertyId::Opacity
+            )
+        }
+        fn keyframes_are_compositor(kf: &crate::css::KeyframesRule) -> bool {
+            kf.frames
+                .iter()
+                .all(|f| f.decls.iter().all(|d| is_compositor(&d.prop)))
+        }
+        if now <= prev_now {
+            return false;
+        }
+        let anim_finished_in = |a: &RunningAnim| {
+            let end = a.start_time + a.spec.delay as f64 + a.duration.max(0.0) as f64;
+            end > prev_now && end <= now
+        };
+        let trans_finished_in = |t: &RunningTransition| {
+            let end = t.start_time + t.delay as f64 + t.duration as f64;
+            end > prev_now && end <= now
+        };
+        self.anims
+            .iter()
+            .any(|(_, a)| anim_finished_in(a) && !keyframes_are_compositor(&a.keyframes))
+            || self
+                .transitions
+                .iter()
+                .any(|(_, t)| trans_finished_in(t) && !is_compositor(&t.prop))
+    }
+
     /// Earliest point in the future at which the timeline needs a tick
     /// (a delayed animation starts, or a finished animation would be
     /// relevant again). `None` means the timeline has nothing pending — the
