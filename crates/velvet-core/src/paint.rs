@@ -169,6 +169,15 @@ fn paint_node(
         }
     }
 
+    // Hit box: pushed BEFORE the children are painted, so the hit-box vector
+    // is in paint order and `hit_test`'s reverse walk resolves topmost-first —
+    // the innermost element painted over a point wins, exactly like a browser.
+    // (Pushed after the children instead, the root would shadow everything
+    // below it and taps would always land on the outermost element.)
+    if !style.pointer_events_none {
+        hit.push(HitBox { node, rect: border });
+    }
+
     // Children in stacking order: negative z-index, then in-flow / auto,
     // then positive z-index (approximate spec stacking within the context).
     let children: Vec<NodeId> = cx.dom.element_children(node).collect();
@@ -200,10 +209,6 @@ fn paint_node(
     }
     if pushed_opacity {
         scene.pop_layer();
-    }
-
-    if !style.pointer_events_none {
-        hit.push(HitBox { node, rect: border });
     }
 }
 

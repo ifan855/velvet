@@ -19,8 +19,5 @@ peniko = "0.6.1"
 precomputed-hash = "0.1.1"
 selectors = "0.44.0"
 taffy = "0.17.0"
-vello = "0.12.1"
+vello = { version = "0.12.1", default-features = false }
 
-[dev-dependencies]
-pollster = "1.0.3"
-wgpu = "30.0.2"

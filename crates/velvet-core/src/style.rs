@@ -1681,8 +1681,39 @@ fn apply_parsed(style: &mut ComputedStyle, prop: &PropertyId, pv: ParsedValue) {
         (PropertyId::Animation, PV::Animations(specs)) => {
             style.animations = specs;
         }
-        (PropertyId::AnimationName, PV::Animations(specs)) => {
-            style.animations = specs;
+        // animation-* longhands patch the shorthand's list per index
+        // (css-animations): each longhand fills its own slot, missing slots
+        // get initial values. Replacing the list wholesale would silently
+        // destroy `animation: pop 0.5s ease-out both; animation-delay: 1s;`.
+        (
+            PropertyId::AnimationName
+            | PropertyId::AnimationDuration
+            | PropertyId::AnimationTimingFunction
+            | PropertyId::AnimationDelay
+            | PropertyId::AnimationIterationCount
+            | PropertyId::AnimationDirection
+            | PropertyId::AnimationFillMode
+            | PropertyId::AnimationPlayState,
+            PV::Animations(specs),
+        ) => {
+            let n = style.animations.len().max(specs.len());
+            style
+                .animations
+                .resize(n, crate::decl::AnimationSpec::default());
+            for (i, src) in specs.iter().enumerate() {
+                let slot = &mut style.animations[i];
+                match prop {
+                    PropertyId::AnimationName => slot.name = src.name.clone(),
+                    PropertyId::AnimationDuration => slot.duration = src.duration,
+                    PropertyId::AnimationTimingFunction => slot.easing = src.easing.clone(),
+                    PropertyId::AnimationDelay => slot.delay = src.delay,
+                    PropertyId::AnimationIterationCount => slot.iteration = src.iteration,
+                    PropertyId::AnimationDirection => slot.direction = src.direction,
+                    PropertyId::AnimationFillMode => slot.fill = src.fill,
+                    PropertyId::AnimationPlayState => slot.play_state = src.play_state,
+                    _ => {}
+                }
+            }
         }
         (PropertyId::BoxSizing, PV::Keyword(k)) => {
             style.box_sizing_border = k == "border-box";

@@ -507,12 +507,76 @@ impl AnimationTimeline {
         underlying.map(|u| extract_prop(u, prop))
     }
 
-    /// Advance to `now`: returns true if anything is still animating.
+    /// Whether the keyframe animation still **drives repaints** at `now`.
+    ///
+    /// Finished animations stay in the timeline (their fill-mode end value
+    /// keeps applying through `effective_styles`, and a fresh cascade must
+    /// not restart them), but they no longer count as work to do: a document
+    /// whose animations have all finished is static and the embedder can stop
+    /// ticking and painting. Paused animations are frozen frames too — they
+    /// only resume through a style change, which arrives as an event.
+    pub(crate) fn anim_in_flight(a: &RunningAnim, now: f64) -> bool {
+        if matches!(a.spec.play_state, crate::decl::AnimPlayState::Paused) {
+            return false;
+        }
+        let elapsed = (now - a.start_time) as f32 - a.spec.delay;
+        if elapsed < 0.0 {
+            // In the delay window the value is constant (backwards fill or
+            // nothing) — already painted by the cascade that started it.
+            return false;
+        }
+        if a.spec.iteration == ANIM_INFINITE {
+            return true;
+        }
+        elapsed < a.duration.max(0.0001) * a.spec.iteration.max(0.0)
+    }
+
+    /// Advance to `now`: returns true if anything still needs repaints.
+    ///
+    /// Transitions are dropped once complete. Keyframe animations are
+    /// *retained* after finishing (fill-mode end values keep applying and a
+    /// re-cascade must not restart them) but no longer count as animating.
     pub fn tick(&mut self, now: f64) -> bool {
         self.transitions
             .retain(|(_, t)| (now - t.start_time) as f32 - t.delay < t.duration);
-        // Anims are retained while running; engine may re-sync them per cascade.
-        !self.transitions.is_empty() || !self.anims.is_empty()
+        !self.transitions.is_empty() || self.anims.iter().any(|(_, a)| Self::anim_in_flight(a, now))
+    }
+
+    /// Earliest point in the future at which the timeline needs a tick
+    /// (a delayed animation starts, or a finished animation would be
+    /// relevant again). `None` means the timeline has nothing pending — the
+    /// embedder can block on input events. In-flight animations are not
+    /// considered (their caller pumps at frame rate while they run).
+    pub fn next_wake(&self, now: f64) -> Option<f64> {
+        let mut wake: Option<f64> = None;
+        let mut consider = |t: f64| {
+            if t > now {
+                wake = Some(match wake {
+                    Some(w) => w.min(t),
+                    None => t,
+                });
+            }
+        };
+        for (_, t) in &self.transitions {
+            consider(t.start_time + t.delay as f64 + t.duration as f64);
+        }
+        for (_, a) in &self.anims {
+            if Self::anim_in_flight(a, now) {
+                continue;
+            }
+            if matches!(a.spec.play_state, crate::decl::AnimPlayState::Paused) {
+                continue;
+            }
+            let start = a.start_time + a.spec.delay as f64;
+            if now < start {
+                consider(start);
+                continue;
+            }
+            if a.spec.iteration != ANIM_INFINITE {
+                consider(start + (a.duration.max(0.0001) * a.spec.iteration.max(0.0)) as f64);
+            }
+        }
+        wake
     }
 
     pub fn is_animating(&self, node: crate::dom::NodeId) -> bool {

@@ -303,3 +303,216 @@ fn border_radius_and_gradients_paint() {
     let mut scene = vello::Scene::new();
     doc.render(&mut scene);
 }
+
+// -- on-demand rendering -----------------------------------------------------
+// The embedder contract: `tick` returns true only while something actually
+// needs a repaint, `is_busy`/`next_wake` drive the idle event-loop policy.
+// A document whose entrance animations have finished must go fully idle —
+// the Android demo previously re-rendered a static screen forever because
+// finished keyframe animations were never retired.
+
+#[test]
+fn document_goes_idle_after_finite_animation() {
+    let mut doc = Document::new();
+    doc.set_viewport(400.0, 300.0, 1.0);
+    doc.set_stylesheet(
+        Origin::Author,
+        r#"
+        @keyframes rise { from { transform: translateY(14px); opacity: 0; }
+                          to   { transform: translateY(0px); opacity: 1; } }
+        .tile { animation: rise 0.5s ease-out both; }
+    "#,
+    );
+    doc.set_html("<body><div class=tile>x</div></body>");
+    assert!(doc.tick(0.0), "initial load needs a frame");
+    doc.render(&mut vello::Scene::new());
+    assert!(doc.tick(0.2), "mid-flight animation needs repaints");
+    assert!(doc.is_busy());
+    // Past delay + duration the animation has finished: nothing left to paint.
+    assert!(
+        !doc.tick(2.0),
+        "finished animation must not keep repainting"
+    );
+    assert!(
+        !doc.is_busy(),
+        "document is static after the animation ends"
+    );
+    assert!(doc.next_wake(2.0).is_none(), "no future work scheduled");
+    // Fill-forwards end value still applies (opacity animated from 0 → 1).
+    let mut scene = vello::Scene::new();
+    doc.render(&mut scene); // must paint the filled end state, not panic
+}
+
+#[test]
+fn delayed_animation_schedules_a_wake() {
+    let mut doc = Document::new();
+    doc.set_viewport(400.0, 300.0, 1.0);
+    doc.set_stylesheet(
+        Origin::Author,
+        r#"
+        @keyframes pop { from { opacity: 0; } to { opacity: 1; } }
+        .tile { animation: pop 0.5s ease-out both; animation-delay: 1s; }
+    "#,
+    );
+    doc.set_html("<body><div class=tile>x</div></body>");
+    assert!(doc.tick(0.0));
+    doc.render(&mut vello::Scene::new());
+    // During the delay window the frame is static (backwards-fill value was
+    // painted with the cascade), but the timeline must schedule a wake-up.
+    assert!(!doc.tick(0.5), "delay window paints nothing new");
+    assert!(!doc.is_busy());
+    let wake = doc
+        .next_wake(0.5)
+        .expect("delayed animation must schedule a wake");
+    assert!(
+        (wake - 1.0).abs() < 0.01,
+        "wake at delay end (~1.0s), got {wake}"
+    );
+    assert!(doc.tick(1.2), "animation is in flight after the delay");
+    assert!(!doc.tick(3.0), "finished again — idle");
+}
+
+#[test]
+fn scroll_marks_document_dirty() {
+    let mut doc = Document::new();
+    doc.set_viewport(400.0, 300.0, 1.0);
+    doc.set_stylesheet(
+        Origin::Author,
+        r#"
+        body { margin: 0; }
+        .scroller { width: 400px; height: 300px; overflow-y: scroll; }
+        .content { height: 900px; }
+    "#,
+    );
+    doc.set_html("<body><div class=scroller><div class=content>s</div></div></body>");
+    doc.tick(0.0);
+    doc.render(&mut vello::Scene::new()); // records hit boxes
+    let hit = doc.hit_test(10.0, 10.0).expect("hit inside scroller");
+    let _ = hit;
+    assert!(!doc.tick(5.0), "static before scrolling");
+    let scrolled = doc.scroll(10.0, 10.0, 0.0, 50.0);
+    assert!(scrolled, "scroller should consume the scroll");
+    // The offset change must reach the embedder even without a restyle —
+    // this was dropped before (the Android loop never repainted drags).
+    assert!(doc.is_busy(), "scroll dirties the paint tier");
+    assert!(doc.tick(5.01), "tick surfaces the paint-dirty flag");
+    assert!(!doc.tick(5.02), "and goes idle again after the repaint");
+}
+
+#[test]
+fn holding_a_finger_produces_no_continuous_repaints() {
+    let mut doc = Document::new();
+    doc.set_viewport(400.0, 300.0, 1.0);
+    doc.set_stylesheet(
+        Origin::Author,
+        r#"
+        body { margin: 0; }
+        .plain { width: 200px; height: 200px; }
+    "#,
+    );
+    doc.set_html("<body><div class=plain>x</div></body>");
+    doc.tick(0.0);
+    doc.render(&mut vello::Scene::new());
+    assert!(!doc.tick(1.0), "idle before the tap");
+    doc.pointer_down(50.0, 50.0);
+    // :active applies on down — exactly ONE frame, then the hold is static.
+    assert!(doc.tick(1.05), "press applies :active — one frame");
+    doc.render(&mut vello::Scene::new());
+    for t in [1.1, 1.5, 2.0] {
+        assert!(!doc.tick(t), "holding still at {t}s must not repaint");
+    }
+    doc.pointer_up(50.0, 50.0);
+    assert!(doc.tick(2.05), "release clears :active — one frame");
+    doc.render(&mut vello::Scene::new());
+    assert!(!doc.tick(2.1), "idle again after the release");
+}
+
+#[test]
+fn reload_does_not_ghost_transition_from_the_previous_page() {
+    let mut doc = Document::new();
+    doc.set_viewport(400.0, 300.0, 1.0);
+    doc.set_stylesheet(
+        Origin::Author,
+        r#"
+        .box { width: 40px; height: 40px; transition: background-color 0.3s; }
+        .a { background: oklch(0.2 0.05 0); }
+        .b { background: oklch(0.8 0.05 180); }
+    "#,
+    );
+    doc.set_html("<body><div class=\"box a\"></div></body>");
+    doc.tick(0.0);
+    doc.render(&mut vello::Scene::new());
+    // Load a second page: fresh DOM, same node ids. The first cascade of the
+    // new document must diff against nothing — not against the previous
+    // page's computed styles (that spawned ghost background transitions).
+    doc.set_html("<body><div class=\"box b\"></div></body>");
+    assert!(
+        !doc.is_animating(),
+        "page load must not transition from the previous page's styles"
+    );
+    assert!(doc.tick(0.3), "the new page needs its first paint");
+    doc.render(&mut vello::Scene::new()); // the embedder paints → dirty cleared
+    assert!(
+        !doc.tick(0.31),
+        "and then it is static — no transition tail"
+    );
+}
+
+#[test]
+fn hit_test_resolves_the_topmost_innermost_element() {
+    let mut doc = Document::new();
+    doc.set_viewport(400.0, 300.0, 1.0);
+    doc.set_stylesheet(
+        Origin::Author,
+        r#"
+        body { margin: 0; }
+        .outer { width: 400px; height: 300px; }
+        .inner { width: 100px; height: 100px; }
+    "#,
+    );
+    doc.set_html("<body><div class=outer id=outer><div class=inner id=inner>x</div></div></body>");
+    doc.tick(0.0);
+    doc.render(&mut vello::Scene::new());
+    let hit = doc.hit_test(50.0, 50.0).expect("tap inside both boxes");
+    let id = doc
+        .dom
+        .node(hit)
+        .element()
+        .and_then(|e| e.id().map(|s| s.to_string()));
+    assert_eq!(
+        id.as_deref(),
+        Some("inner"),
+        "innermost element wins the tap"
+    );
+    let hit_outside = doc.hit_test(300.0, 50.0).expect("tap on outer only");
+    let id_outside = doc
+        .dom
+        .node(hit_outside)
+        .element()
+        .and_then(|e| e.id().map(|s| s.to_string()));
+    assert_eq!(id_outside.as_deref(), Some("outer"));
+}
+
+#[test]
+fn infinite_animation_still_needs_frames() {
+    let mut doc = Document::new();
+    doc.set_viewport(400.0, 300.0, 1.0);
+    doc.set_stylesheet(
+        Origin::Author,
+        r#"
+        @keyframes drift { from { transform: translateX(0px); }
+                           to   { transform: translateX(10px); } }
+        .glow { animation: drift 2s linear infinite alternate; }
+    "#,
+    );
+    doc.set_html("<body><div class=glow>x</div></body>");
+    doc.tick(0.0);
+    assert!(doc.is_busy(), "infinite animation = continuous work");
+    for t in [2.0, 10.0, 60.0] {
+        assert!(doc.tick(t), "still animating at {t}s");
+    }
+    assert!(
+        doc.next_wake(10.0).is_none(),
+        "no schedulable end — pump at frame rate"
+    );
+}

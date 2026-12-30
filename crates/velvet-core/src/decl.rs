@@ -2224,7 +2224,12 @@ fn parse_animation_prop(prop: &PropertyId, raw: &str) -> Option<ParsedValue> {
                 _ => {}
             }
         }
-        if !spec.name.is_empty() {
+        // Shorthand parts must carry a name; animation-* longhands have none —
+        // their spec patch (cascade in style.rs) reads only the relevant
+        // field. Rejecting them here would silently drop `animation-delay`
+        // etc. after an `animation:` shorthand.
+        let is_longhand = !matches!(prop, Animation);
+        if !spec.name.is_empty() || is_longhand {
             specs.push(spec);
         }
     }

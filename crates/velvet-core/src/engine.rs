@@ -96,6 +96,9 @@ pub struct Document {
     hit_boxes: Vec<HitBox>,
     dirty_style: bool,
     dirty_layout: bool,
+    /// Scene changed without a style/layout pass (e.g. a scroll offset moved).
+    /// Cheapest dirty tier: repaint only, no cascade, no relayout.
+    dirty_paint: bool,
     now: f64,
     last_hover: Option<NodeId>,
     last_active: Option<NodeId>,
@@ -134,6 +137,7 @@ impl Document {
             hit_boxes: Vec::new(),
             dirty_style: true,
             dirty_layout: true,
+            dirty_paint: false,
             now: 0.0,
             last_hover: None,
             last_active: None,
@@ -161,6 +165,16 @@ impl Document {
         self.values.clear();
         self.details_open.clear();
         self.popup = None;
+        // Drop everything derived from the previous document: computed styles
+        // (otherwise the first cascade of the new page diff-styles against the
+        // old page and spawns ghost transitions), layout geometry, hit boxes
+        // and scroll positions (node ids are fresh per parse anyway).
+        self.styles.clear();
+        self.pseudo_styles.clear();
+        self.layout = None;
+        self.hit_boxes.clear();
+        self.scroll_offsets.clear();
+        self.dirty_paint = false;
         // Initial form state from attributes.
         for el in self.dom.descendants(self.dom.document) {
             let mut st = ElementState::default();
@@ -503,11 +517,40 @@ impl Document {
                 self.dirty_layout = true;
             }
         }
-        self.dirty_layout || animating
+        let paint_dirty = std::mem::take(&mut self.dirty_paint);
+        self.dirty_layout || animating || paint_dirty
+    }
+
+    /// Whether the document has pending work at its last-ticked clock: dirty
+    /// flags or in-flight animation. Embedders use this to choose between
+    /// pumping at frame rate and blocking on input events (see `next_wake`).
+    pub fn is_busy(&self) -> bool {
+        self.dirty_style
+            || self.dirty_layout
+            || self.dirty_paint
+            || !self.timeline.transitions.is_empty()
+            || self
+                .timeline
+                .anims
+                .iter()
+                .any(|(_, a)| AnimationTimeline::anim_in_flight(a, self.now))
+    }
+
+    /// Earliest future clock time at which the document will need a tick
+    /// (delayed animations starting etc.). `None` = fully idle; an embedder
+    /// with an idle document can block on input/lifecycle events and wake on
+    /// this schedule instead of spinning.
+    pub fn next_wake(&self, now: f64) -> Option<f64> {
+        self.timeline.next_wake(now)
     }
 
     pub fn is_animating(&self) -> bool {
-        !self.timeline.transitions.is_empty() || !self.timeline.anims.is_empty()
+        !self.timeline.transitions.is_empty()
+            || self
+                .timeline
+                .anims
+                .iter()
+                .any(|(_, a)| AnimationTimeline::anim_in_flight(a, self.now))
     }
 
     // -- layout + paint ----------------------------------------------------
@@ -784,23 +827,37 @@ impl Document {
 
     pub fn pointer_down(&mut self, x: f32, y: f32) {
         if let Some(t) = self.hit_test(x, y) {
-            self.last_active = Some(t);
             let mut chain: Vec<NodeId> = vec![t];
             for a in self.dom.ancestors(t) {
                 chain.push(a);
             }
+            // Only dirty the document when the :active chain actually changes —
+            // a press on an already-inactive non-interactive element paints
+            // nothing new, and the embedder should stay idle after it.
+            let mut changed = false;
             for (&n, st) in self.states.iter_mut() {
-                st.active = chain.contains(&n);
+                let should = chain.contains(&n);
+                if st.active != should {
+                    st.active = should;
+                    changed = true;
+                }
             }
-            self.dirty_style = true;
+            if changed {
+                self.last_active = Some(t);
+                self.dirty_style = true;
+            }
         }
     }
 
     /// Mouse released. Returns resulting click events (target node etc.).
     pub fn pointer_up(&mut self, x: f32, y: f32) -> Vec<UiEvent> {
         let mut events = Vec::new();
+        let mut was_active = false;
         for st in self.states.values_mut() {
-            st.active = false;
+            if st.active {
+                st.active = false;
+                was_active = true;
+            }
         }
         let hit = self.hit_test(x, y);
 
@@ -832,8 +889,12 @@ impl Document {
         }
 
         if let Some(t) = hit {
-            // Click: focus + toggle controls.
-            self.set_focus(t);
+            // Click: focus + toggle controls. Focus moved *by pointer* does not
+            // match :focus-visible (browser behavior), and re-tapping the
+            // already-focused node must not dirty the document.
+            if self.focus_node() != Some(t) {
+                self.set_focus_inner(t, false);
+            }
             let tag = self.dom.node(t).tag().to_string();
             // <summary> toggles its <details>.
             if tag == "summary" {
@@ -904,7 +965,10 @@ impl Document {
                 self.dispatch_event(EventKind::Click { x, y, value }, t);
             }
         }
-        self.dirty_style = true;
+        if was_active {
+            // :active cleared — repaint only if something showed it.
+            self.dirty_style = true;
+        }
         events
     }
 
@@ -1124,24 +1188,46 @@ impl Document {
     }
 
     pub fn set_focus(&mut self, node: NodeId) {
+        self.set_focus_inner(node, true);
+    }
+
+    /// Shared focus setter; `focus_visible` distinguishes keyboard-driven
+    /// focus (rings allowed) from pointer taps (browsers don't match
+    /// `:focus-visible` there). Only dirties on an actual state change.
+    fn set_focus_inner(&mut self, node: NodeId, focus_visible: bool) {
+        let mut changed = false;
         for (n, st) in self.states.iter_mut() {
-            st.focus = *n == node;
-            if *n != node {
-                st.focus_visible = false;
+            let want_focus = *n == node;
+            let want_visible = want_focus && focus_visible;
+            if st.focus != want_focus {
+                st.focus = want_focus;
+                changed = true;
+            }
+            if st.focus_visible != want_visible {
+                st.focus_visible = want_visible;
+                changed = true;
             }
         }
-        if let Some(st) = self.states.get_mut(&node) {
-            st.focus_visible = true;
+        if changed {
+            self.dirty_style = true;
         }
-        self.dirty_style = true;
     }
 
     pub fn clear_focus(&mut self) {
+        let mut changed = false;
         for st in self.states.values_mut() {
-            st.focus = false;
-            st.focus_visible = false;
+            if st.focus {
+                st.focus = false;
+                changed = true;
+            }
+            if st.focus_visible {
+                st.focus_visible = false;
+                changed = true;
+            }
         }
-        self.dirty_style = true;
+        if changed {
+            self.dirty_style = true;
+        }
     }
 
     /// Wheel/trackpad scroll at (x, y) by (dx, dy) in px.
@@ -1177,7 +1263,12 @@ impl Document {
                 let old = cur.1;
                 cur.1 = (cur.1 + dy).clamp(0.0, max);
                 cur.0 = (cur.0 + dx).max(0.0);
-                return cur.1 != old;
+                let moved = cur.1 != old;
+                if moved {
+                    // Scroll changes pixels only — repaint, no restyle/relayout.
+                    self.dirty_paint = true;
+                }
+                return moved;
             }
             target = self.dom.parent(t);
         }
@@ -1200,7 +1291,11 @@ impl Document {
         let cur = self.scroll_offsets.entry(root).or_insert((0.0, 0.0));
         let old = cur.1;
         cur.1 = (cur.1 + dy).clamp(0.0, max);
-        cur.1 != old
+        let moved = cur.1 != old;
+        if moved {
+            self.dirty_paint = true;
+        }
+        moved
     }
 
     /// Keyboard text input into the focused input/textarea.

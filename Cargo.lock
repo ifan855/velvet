@@ -2848,12 +2848,10 @@ dependencies = [
  "parlance",
  "parley",
  "peniko",
- "pollster",
  "precomputed-hash",
  "selectors",
  "taffy",
  "vello",
- "wgpu",
 ]
 
 [[package]]
