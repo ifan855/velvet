@@ -860,20 +860,22 @@ mod android {
                 Ok(Err(err)) => {
                     *state = None;
                     *attempts += 1;
+                    let attempts = *attempts;
                     log::error!(
-                        "vello renderer creation failed (attempt {*attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
+                        "vello renderer creation failed (attempt {attempts}/{MAX_SETUP_ATTEMPTS}): {err}"
                     );
-                    return Err(*attempts >= MAX_SETUP_ATTEMPTS);
+                    return Err(attempts >= MAX_SETUP_ATTEMPTS);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     // The worker died without a result (thread aborted).
                     *state = None;
                     *attempts += 1;
+                    let attempts = *attempts;
                     log::error!(
-                        "vello renderer build worker died (attempt {*attempts}/{MAX_SETUP_ATTEMPTS})"
+                        "vello renderer build worker died (attempt {attempts}/{MAX_SETUP_ATTEMPTS})"
                     );
-                    return Err(*attempts >= MAX_SETUP_ATTEMPTS);
+                    return Err(attempts >= MAX_SETUP_ATTEMPTS);
                 }
             }
         }
@@ -1271,7 +1273,13 @@ mod android {
                             let window = app
                                 .native_window()
                                 .ok_or_else(|| "no native window after InitWindow")?;
-                            attach_surface(g, probe, &window, window.width().max(1) as u32, window.height().max(1) as u32)
+                            attach_surface(
+                                g,
+                                probe,
+                                &window,
+                                window.width().max(1) as u32,
+                                window.height().max(1) as u32,
+                            )
                         });
                     match attached {
                         Ok(()) => {
@@ -1466,7 +1474,6 @@ mod android {
                             Err(fallback) => {
                                 if fallback {
                                     probe_ix += 1;
-                                    renderer_build_attempts = 0;
                                     gfx = None;
                                     // A stale build result belongs to the dead GPU stack — drop it.
                                     renderer_build = None;
@@ -1512,7 +1519,17 @@ mod android {
                                 drag_total += dx.abs() + dy.abs();
                                 if drag_total > DRAG_SLOP_PX {
                                     dragging = true;
-                                    doc.scroll(x, y, -drag_accum.0, -drag_accum.1);
+                                    // Touch scrolling like a browser: the
+                                    // innermost scrollable container under the
+                                    // finger scrolls; a plain page falls back
+                                    // to the root viewport scroll (without the
+                                    // fallback, dragging over ordinary content
+                                    // did nothing at all).
+                                    let dx = -drag_accum.0;
+                                    let dy = -drag_accum.1;
+                                    if !doc.scroll(x, y, dx, dy) {
+                                        doc.scroll_root(dy);
+                                    }
                                     drag_accum = (0.0, 0.0);
                                 }
                             }

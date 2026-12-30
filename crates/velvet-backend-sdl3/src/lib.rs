@@ -241,6 +241,14 @@ pub fn run_window_with_events(
     let start = std::time::Instant::now();
     let mut last_frame = 0.0f64;
 
+    // Touch drag-to-scroll (parity with the Android backend): a finger drag
+    // scrolls the innermost scrollable container under it, or the page root;
+    // a drag suppresses the tap the finger would otherwise land.
+    let finger_slop_px = 12.0f32;
+    let mut finger_pos: Option<(f32, f32)> = None;
+    let mut finger_dragging = false;
+    let mut finger_drag_total = 0.0f32;
+
     'main: loop {
         let now = start.elapsed().as_secs_f64();
         for event in event_pump.poll_iter() {
@@ -267,20 +275,44 @@ pub fn run_window_with_events(
                     let events = doc.pointer_up(x, y);
                     on_frame(&mut doc, &events, now - last_frame);
                 }
-                // Touch: tap emulates hover+active like mobile Chrome.
+                // Touch: tap emulates hover+active like mobile Chrome; a
+                // drag beyond the slop scrolls instead of tapping.
                 sdl3::event::Event::FingerDown { x, y, .. } => {
                     let (px, py) = (x * size.0 as f32, y * size.1 as f32);
+                    finger_pos = Some((px, py));
+                    finger_dragging = false;
+                    finger_drag_total = 0.0;
                     doc.pointer_move(px, py);
                     doc.pointer_down(px, py);
                 }
                 sdl3::event::Event::FingerMotion { x, y, .. } => {
-                    doc.pointer_move(x * size.0 as f32, y * size.1 as f32);
+                    let (px, py) = (x * size.0 as f32, y * size.1 as f32);
+                    doc.pointer_move(px, py);
+                    if let Some((lx, ly)) = finger_pos {
+                        let (dx, dy) = (px - lx, py - ly);
+                        finger_drag_total += dx.abs() + dy.abs();
+                        if finger_drag_total > finger_slop_px {
+                            finger_dragging = true;
+                            if !doc.scroll(px, py, -dx, -dy) {
+                                doc.scroll_root(-dy);
+                            }
+                        }
+                        finger_pos = Some((px, py));
+                    }
                 }
                 sdl3::event::Event::FingerUp { x, y, .. } => {
                     let (px, py) = (x * size.0 as f32, y * size.1 as f32);
                     doc.pointer_move(px, py);
-                    let events = doc.pointer_up(px, py);
-                    on_frame(&mut doc, &events, now - last_frame);
+                    finger_pos = None;
+                    if finger_dragging {
+                        // A scroll gesture releases without clicking.
+                        let _ = doc.pointer_up(px, py);
+                    } else {
+                        let events = doc.pointer_up(px, py);
+                        on_frame(&mut doc, &events, now - last_frame);
+                    }
+                    finger_dragging = false;
+                    finger_drag_total = 0.0;
                 }
                 sdl3::event::Event::MouseWheel { x, y, .. } => {
                     let px = y as f32 * 40.0;
@@ -310,8 +342,8 @@ pub fn run_window_with_events(
         let needs_repaint = doc.tick(now);
         if needs_repaint {
             scene.reset();
-            doc.render(&mut scene);            // The scene is authored in CSS px; scale it into the
-            // device-pixel target (identity at dpr 1).
+            doc.render(&mut scene); // The scene is authored in CSS px; scale it into the
+                                    // device-pixel target (identity at dpr 1).
             let scaled;
             let render_scene: &vello::Scene = if (dpr - 1.0).abs() > f32::EPSILON {
                 scaled = {

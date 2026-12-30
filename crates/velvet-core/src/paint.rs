@@ -75,7 +75,13 @@ fn paint_node(
         return;
     };
 
-    let (sx, sy) = if matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto) {
+    // Scroll offsets apply to `overflow-y: scroll/auto` containers — and to
+    // the root element, which always scrolls as a page even though its
+    // computed overflow is `visible` (browsers scroll the viewport, not a
+    // container). Without the root case here, `scroll_root` stored an offset
+    // that paint silently ignored and wheel/touch page scrolling did nothing.
+    let is_root_el = cx.dom.element_children(cx.dom.document).next() == Some(node);
+    let (sx, sy) = if matches!(style.overflow_y, Overflow::Scroll | Overflow::Auto) || is_root_el {
         cx.scroll_offsets.get(&node).copied().unwrap_or((0.0, 0.0))
     } else {
         (0.0, 0.0)

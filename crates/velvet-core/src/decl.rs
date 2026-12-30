@@ -2345,7 +2345,9 @@ fn parse_track(parser: &mut Parser, env: &ValueEnv) -> Option<Track> {
     parser.skip_whitespace();
     let tok = parser.next().ok()?;
     Some(match tok {
-        cssparser::Token::Dimension { value, ref unit, .. } => {
+        cssparser::Token::Dimension {
+            value, ref unit, ..
+        } => {
             if unit.eq_ignore_ascii_case("fr") {
                 // `1fr` is a Dimension token with the unit "fr" — treating it
                 // as a length turned every flexible grid track into 1px.
